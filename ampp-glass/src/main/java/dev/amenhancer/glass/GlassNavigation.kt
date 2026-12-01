@@ -3,7 +3,6 @@ package dev.amenhancer.glass
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -24,14 +23,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.FirstBaseline
-import androidx.compose.ui.layout.LastBaseline
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
@@ -43,22 +39,22 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalFontFamilyResolver
-import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
+import android.os.Build
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
@@ -67,8 +63,8 @@ import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.lens
 import com.kyant.shapes.Capsule
+import com.kyant.shapes.RoundedCornerStyle
 import dev.amenhancer.backdrop.VibrantBlur
-import dev.amenhancer.backdrop.traceBackdrop
 import kotlin.math.roundToInt
 
 data class GlassTab(
@@ -115,11 +111,18 @@ fun GlassNavigation(
 ) {
     // The reference drag animation normalizes by tabsCount - 1. Keep a one-tab host native.
     if (tabs.size < 2) return
+    val motionEnabled = rememberNavigationMotionEnabled()
+    val nativeEffects = NavigationGlass.supportsBlur(Build.VERSION.SDK_INT, LocalView.current.isHardwareAccelerated)
+    val palette = NavigationGlass.palette(isSystemInDarkTheme())
+    val surface = Color(palette.surface).copy(alpha = NavigationGlass.SurfaceAlpha)
+    val labelsOnly = NavigationGlass.labelsOnly(LocalDensity.current.fontScale)
+    val continuousShape = remember { Capsule(RoundedCornerStyle.Continuous) }
     val index = GlassPolicy.selectedIndex(tabs.map { it.id }, selectedId) ?: return
     val confirmedIndex = rememberUpdatedState(index)
     val confirmedId = rememberUpdatedState(selectedId)
     val select = rememberUpdatedState(onSelect)
     var rejectedSelection by remember { mutableIntStateOf(0) }
+    var semanticSelectionRevision by remember { mutableIntStateOf(0) }
     fun request(tab: GlassTab) {
         if (!tab.enabled || select.value(tab.id) != tab.id) rejectedSelection++
     }
@@ -137,12 +140,8 @@ fun GlassNavigation(
     val expandedInteractive by remember {
         derivedStateOf { GlassBarCollapsePolicy.expandedInteractive(liveProgress.value()) }
     }
-    // The visible and refraction rows share only the latest layout for each current tab.
-    // Keep BasicText in the visible row so its semantics and font invalidation stay native.
-    val labelLayouts = if (collapseProgress != null) remember(
-        tabs, style, foreground, LocalConfiguration.current, LocalDensity.current,
-        LocalLayoutDirection.current, LocalFontFamilyResolver.current,
-    ) { HashMap<Int, Pair<Constraints, TextLayoutResult>>() } else null
+    // The reference has a normal visible row and a bold/accent capture row.
+    // The panel records only that content layer; it owns physical pointer input.
     // A menu replacement must discard gestures whose indices refer to the old menu.
     key(tabs.map { it.id }, rejectedSelection) {
         val selection = remember { { confirmedIndex.value } }
@@ -150,34 +149,47 @@ fun GlassNavigation(
         // needs this row box to share the capsule's bottom edge instead of the island's.
         Box(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxWidth().height(panelHeight).align(Alignment.TopStart)) {
-                val tabContent: @Composable androidx.compose.foundation.layout.RowScope.(Boolean) -> Unit = { refraction ->
+                val tabContent: @Composable androidx.compose.foundation.layout.RowScope.(Boolean) -> Unit = { capture ->
                     inCapsule.forEach { tab ->
                         LiquidBottomTab(
-                            shape = GlassCollapseShapes.capsule(collapseProgress != null),
-                            onClick = { if (expandedInteractive) request(tab) },
+                            shape = continuousShape,
+                            semanticsOnly = true,
+                            onClick = {
+                                if (expandedInteractive) {
+                                    // A semantic reselect must interrupt a pointer preview too.
+                                    // Physical taps commit through the panel and never advance this.
+                                    if (tab.enabled) semanticSelectionRevision++
+                                    request(tab)
+                                }
+                            },
                             modifier = Modifier.semantics {
                                 selected = tab.id == selectedId
                                 contentDescription = tab.title
+                                stateDescription = if (tab.id == selectedId) "当前选中" else "未选中"
                             },
                         ) {
-                            if (style == GlassNavigationStyle.Stacked || tab.icon != null) tab.icon?.let { Image(it, null, Modifier.size(24.dp), colorFilter = ColorFilter.tint(foreground)) }
+                            val ink = if (capture || (!nativeEffects && tab.id == selectedId)) accent else foreground
+                            if (!labelsOnly && (style == GlassNavigationStyle.Stacked || tab.icon != null)) tab.icon?.let { Image(it, null, Modifier.size(24.dp), colorFilter = ColorFilter.tint(ink)) }
                             if (style == GlassNavigationStyle.Stacked || tab.icon == null) {
-                                // Recovered Coolapk IconText labels (LiquidBottomNavigationBar.kt
-                                // m9396): 16sp, bold at 17sp while the tab is the selected one.
-                                val selectedTab = tab.id == selectedId
-                                val textStyle = TextStyle(color = foreground,
-                                    fontSize = if (style == GlassNavigationStyle.Stacked) 16.sp else 14.sp,
-                                    fontWeight = if (selectedTab && style == GlassNavigationStyle.Stacked)
+                                // IconText defaults recovered from CoolApk 16.7.0 g19:
+                                // 10sp/12sp, no font padding, 24dp icon and zero item spacing.
+                                // Content appearance and confirmed selection semantics are separate.
+                                val textStyle = TextStyle(color = ink,
+                                    fontSize = if (style == GlassNavigationStyle.Stacked) 10.sp else 14.sp,
+                                    lineHeight = if (style == GlassNavigationStyle.Stacked) 12.sp else TextUnit.Unspecified,
+                                    platformStyle = if (style == GlassNavigationStyle.Stacked)
+                                        PlatformTextStyle(includeFontPadding = false) else null,
+                                    fontWeight = if ((capture || (!nativeEffects && tab.id == selectedId)) && style == GlassNavigationStyle.Stacked)
                                         FontWeight.Bold else FontWeight.Normal)
-                                if (labelLayouts == null) BasicText(tab.title, style = textStyle,
+                                BasicText(tab.title, style = textStyle,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                else NavigationLabel(tab.id, tab.title, textStyle, labelLayouts, refraction)
                             }
                         }
                     }
                 }
                 LiquidBottomTabs(
                     selectedTabIndex = selection,
+                    semanticSelectionRevision = semanticSelectionRevision,
                     // The drag path navigates too, so it takes the same gate as the tap path.
                     onTabSelected = { i ->
                         if (expandedInteractive) inCapsule.getOrNull(i)?.let { if (it.id != confirmedId.value) request(it) }
@@ -189,6 +201,10 @@ fun GlassNavigation(
                     accentOverride = accent,
                     panelHeight = panelHeight,
                     panelBlur = panelBlur,
+                    surfaceColor = surface,
+                    useNativeEffects = nativeEffects,
+                    motionEnabled = motionEnabled,
+                    unfilteredForeground = false,
                     leadingWidth = if (onDrawer == null) 0.dp else panelHeight - 8.dp,
                     leadingContent = onDrawer?.let { open -> {
                         Box(Modifier.width(panelHeight - 8.dp).fillMaxHeight()
@@ -205,7 +221,7 @@ fun GlassNavigation(
                     onExpandRequest = onExpandRequest,
                     collapseReboundScale = collapseReboundScale,
                     expandReboundScale = expandReboundScale,
-                    refractionContent = if (labelLayouts != null) { { tabContent(true) } } else null,
+                    refractionContent = { tabContent(true) },
                 ) {
                     tabContent(false)
                 }
@@ -232,67 +248,6 @@ fun GlassNavigation(
                 }
             }
         }
-    }
-}
-
-/** Reuse visible text only for the semantically hidden, separately tinted refraction row. */
-@Composable
-private fun NavigationLabel(
-    id: Int,
-    title: String,
-    textStyle: TextStyle,
-    layouts: MutableMap<Int, Pair<Constraints, TextLayoutResult>>,
-    refraction: Boolean,
-) {
-    if (!refraction) {
-        val measured = remember(title, textStyle) { arrayOfNulls<TextLayoutResult>(1) }
-        BasicText(title, style = textStyle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            onTextLayout = { measured[0] = it },
-            modifier = Modifier.layout { measurable, constraints ->
-                val child = measurable.measure(constraints)
-                measured[0]?.let { layouts[id] = constraints to it }
-                layout(child.width, child.height, mapOf(
-                    FirstBaseline to child[FirstBaseline], LastBaseline to child[LastBaseline],
-                )) { child.placeRelative(0, 0) }
-            },
-        )
-        return
-    }
-    val fontResolver = LocalFontFamilyResolver.current
-    var sharedLayout by remember { mutableStateOf<TextLayoutResult?>(null, referentialEqualityPolicy()) }
-    Layout(
-        content = {
-            // A reused label still needs a real placed drawing node in the recorded source.
-            // Skipping the Box's inner coordinator also skipped its drawWithContent path.
-            Canvas(Modifier) {
-                sharedLayout?.let { drawText(it, color = textStyle.color) }
-            }
-            BasicText(title, style = textStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        },
-    ) { measurables, constraints ->
-            val candidate = layouts[id]?.takeIf { (originalConstraints, result) ->
-                val input = result.layoutInput
-                originalConstraints == constraints && input.text.text == title &&
-                    input.style.hasSameLayoutAffectingAttributes(textStyle) &&
-                    input.fontFamilyResolver === fontResolver && input.layoutDirection == layoutDirection &&
-                    input.density.density == density && input.density.fontScale == fontScale &&
-                    !result.multiParagraph.intrinsics.hasStaleResolvedFonts
-            }?.second
-            sharedLayout = candidate
-            if (candidate != null) traceBackdrop("AM++/nav/labelReuse") {
-                val drawing = measurables[0].measure(Constraints.fixed(candidate.size.width, candidate.size.height))
-                layout(candidate.size.width, candidate.size.height, mapOf(
-                    FirstBaseline to candidate.firstBaseline.roundToInt(),
-                    LastBaseline to candidate.lastBaseline.roundToInt(),
-                )) { drawing.placeRelative(0, 0) }
-            } else traceBackdrop("AM++/nav/labelFallback") {
-                // A source measured later, changed fonts, or different constraints keeps the
-                // original BasicText path. Never stretch or crop a layout from another width.
-                val child = measurables[1].measure(constraints)
-                layout(child.width, child.height, mapOf(
-                    FirstBaseline to child[FirstBaseline], LastBaseline to child[LastBaseline],
-                )) { child.placeRelative(0, 0) }
-            }
     }
 }
 

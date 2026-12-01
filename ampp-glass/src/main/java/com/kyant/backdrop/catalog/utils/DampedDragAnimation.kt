@@ -10,18 +10,24 @@
  * Preview/Dragging split, press preserved until the pill arrives, selection settles without
  * deformation-velocity tracking while a drag release keeps tracking the animated position's
  * velocity, and the render scale applies the velocity deformation whenever the phase is not Idle.
- * The spring numbers remain this project's LiquidMotion roles; the packed `o49` spec values were
- * not recoverable from bytecode. See backdrop/UPSTREAM.md and THIRD_PARTY_NOTICES.md.
+ * The legacy path keeps those roles. An opt-in 16.7 path uses the recovered analytic deformation
+ * spring and token checks from capture/2026-11-10/coolapk-replication/code-inner, with the actual
+ * q59 default motion spec established by the caller. See backdrop/UPSTREAM.md and THIRD_PARTY_NOTICES.md.
  */
 
 package com.kyant.backdrop.catalog.utils
 
 import dev.amenhancer.glass.LiquidMotion
+import dev.amenhancer.glass.CoolapkMotionPhysics
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -30,6 +36,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -48,6 +56,8 @@ class DampedDragAnimation(
     // AM++: observe a completed tap on the floating indicator for native tab reselection.
     val onTap: (() -> Unit)? = null,
     val pressedScaleY: Float = pressedScale,
+    // Opt in only for the 16.7 navigation port; existing shared controls retain their behavior.
+    private val coolapkMotion: Boolean = false,
 ) {
 
     init {
@@ -93,6 +103,12 @@ class DampedDragAnimation(
     private val velocityClock = TimeSource.Monotonic.markNow()
 
     private val velocityTracker = VelocityTracker()
+    private var coolapkGeneration = 0L
+    private var deformationVelocity by mutableFloatStateOf(0f)
+    private var deformationRate = 0f
+    private var deformationTarget = 0f
+    private var deformationLoopGeneration = 0L
+    private var deformationJob: Job? = null
 
     val value: Float get() = valueAnimation.value
     val progress: Float get() = (value - valueRange.start) / (valueRange.endInclusive - valueRange.start)
@@ -100,13 +116,13 @@ class DampedDragAnimation(
     val pressProgress: Float get() = pressProgressAnimation.value
     val scaleX: Float get() = scaleXAnimation.value
     val scaleY: Float get() = scaleYAnimation.value
-    val velocity: Float get() = velocityAnimation.value
+    val velocity: Float get() = if (coolapkMotion) deformationVelocity else velocityAnimation.value
 
     /**
-     * Recovered render scale (LiquidTabMotionState m9344/m9345): the deformation velocity applies
+     * Recovered 16.7 render scale (TabPanelKt m9653/m9654): the deformation velocity applies
      * whenever the phase is not Idle — during the drag and through the settle flight — not only
      * while the finger is down. The coefficients are this project's established port of the
-     * velocity squeeze.
+     * velocity squeeze, also confirmed in the recovered 16.7 functions.
      */
     val renderScaleX: Float
         get() {
@@ -143,6 +159,7 @@ class DampedDragAnimation(
     }
 
     fun press() {
+        if (coolapkMotion) { coolapkPress(); return }
         phase = Phase.Preview
         releaseJob?.cancel()
         pressJob?.cancel()
@@ -162,6 +179,7 @@ class DampedDragAnimation(
     }
 
     fun release() {
+        if (coolapkMotion) { coolapkRelease(); return }
         if (phase == Phase.Idle) return
         phase = Phase.Settling
         dragFrameJob?.cancel()
@@ -199,6 +217,7 @@ class DampedDragAnimation(
     }
 
     fun updateValue(value: Float) {
+        if (coolapkMotion) { coolapkUpdateValue(value); return }
         // The recovered drag path (m9338) promotes the phase to Dragging from either Preview
         // or an ongoing drag; a stale generation must not resurrect a finished interaction.
         if ((phase != Phase.Preview && phase != Phase.Dragging) || !value.isFinite()) return
@@ -228,6 +247,7 @@ class DampedDragAnimation(
     }
 
     fun animateToValue(value: Float) {
+        if (coolapkMotion) { coolapkSelect(value); return }
         if (!value.isFinite()) return
         val targetValue = value.coerceIn(valueRange)
         if (phase == Phase.Idle && this.value == targetValue) return
@@ -251,6 +271,15 @@ class DampedDragAnimation(
      * tracker and starts from zero velocity — use [animateToValue] for that.
      */
     fun settleToValue(value: Float, trackDeformationVelocity: Boolean) {
+        if (coolapkMotion) {
+            if (!value.isFinite()) return
+            val target = value.coerceIn(valueRange)
+            if (phase == Phase.Settling && requestedValue == target && releaseJob?.isActive == true) return
+            val fromDrag = trackDeformationVelocity && phase == Phase.Dragging
+            val token = if (phase == Phase.Idle || phase == Phase.Settling) nextCoolapkGeneration() else coolapkGeneration
+            coolapkSettle(target, token, fromDrag)
+            return
+        }
         if (!value.isFinite()) return
         val targetValue = value.coerceIn(valueRange)
         if (phase == Phase.Idle && this.value == targetValue) return
@@ -303,5 +332,186 @@ class DampedDragAnimation(
                 velocityAnimation.animateTo(targetVelocity, velocityAnimationSpec)
             }
         }
+    }
+
+    /** 16.7 m9729/m9747: obsolete interactions cannot write into the new one. */
+    private fun nextCoolapkGeneration(): Long {
+        coolapkGeneration++
+        motionJob?.cancel()
+        pressJob?.cancel()
+        releaseJob?.cancel()
+        dragFrameJob?.cancel()
+        deformationLoopGeneration++
+        deformationJob?.cancel()
+        pendingDragValue = null
+        velocityTracker.resetTracking()
+        deformationVelocity = 0f
+        deformationRate = 0f
+        deformationTarget = 0f
+        return coolapkGeneration
+    }
+
+    private fun coolapkPress() {
+        val token = nextCoolapkGeneration()
+        phase = Phase.Preview
+        pressJob = animationScope.launch {
+            if (token != coolapkGeneration) return@launch
+            coroutineScope {
+                launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
+                launch { scaleXAnimation.animateTo(pressedScale, scaleXAnimationSpec) }
+                launch { scaleYAnimation.animateTo(pressedScaleY, scaleYAnimationSpec) }
+            }
+        }
+    }
+
+    /** 16.7 m9745: preview a hit cell without claiming a drag or tracking deformation. */
+    fun previewToValue(value: Float) {
+        if (!coolapkMotion) { updateValue(value); return }
+        if (phase != Phase.Preview || !value.isFinite()) return
+        val target = value.coerceIn(valueRange)
+        requestedValue = target
+        val token = coolapkGeneration
+        motionJob = animationScope.launch { animateCoolapkPosition(target, token, false) }
+    }
+
+    private fun coolapkUpdateValue(value: Float) {
+        if ((phase != Phase.Preview && phase != Phase.Dragging) || !value.isFinite()) return
+        phase = Phase.Dragging
+        requestedValue = value.coerceIn(valueRange)
+        pendingDragValue = requestedValue
+        val token = coolapkGeneration
+        startCoolapkVelocityLoop(token)
+        if (dragFrameJob?.isActive == true) return
+        dragFrameJob = animationScope.launch {
+            withFrameNanos { }
+            if (token != coolapkGeneration || (phase != Phase.Preview && phase != Phase.Dragging)) return@launch
+            val target = pendingDragValue ?: return@launch
+            pendingDragValue = null
+            motionJob = animationScope.launch { animateCoolapkPosition(target, token, true) }
+        }
+    }
+
+    /** 16.7 m9728: a programmatic selection does not invent a pointer press. */
+    private fun coolapkSelect(value: Float) {
+        if (!value.isFinite()) return
+        val target = value.coerceIn(valueRange)
+        if (phase == Phase.Idle && this.value == target) return
+        val token = nextCoolapkGeneration()
+        coolapkSettle(target, token, false)
+    }
+
+    private fun coolapkRelease() {
+        if (phase == Phase.Idle || (phase == Phase.Settling && releaseJob?.isActive == true)) return
+        coolapkSettle(requestedValue, coolapkGeneration, phase == Phase.Dragging)
+    }
+
+    /** 16.7 m9752: position, near-target press reset and velocity convergence run together. */
+    private fun coolapkSettle(target: Float, token: Long, trackVelocity: Boolean) {
+        if (token != coolapkGeneration) return
+        dragFrameJob?.cancel()
+        pendingDragValue = null
+        requestedValue = target
+        phase = Phase.Settling
+        if (!trackVelocity) {
+            deformationJob?.cancel()
+            deformationVelocity = 0f
+            deformationRate = 0f
+            deformationTarget = 0f
+        }
+        val velocityLoop = if (trackVelocity) startCoolapkVelocityLoop(token, restart = true) else null
+        releaseJob?.cancel()
+        releaseJob = animationScope.launch {
+            coroutineScope {
+                motionJob = launch { animateCoolapkPosition(target, token, trackVelocity) }
+                launch {
+                    withFrameNanos { }
+                    if (token != coolapkGeneration) return@launch
+                    val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
+                    if (abs(value - target) > threshold) {
+                        snapshotFlow { abs(value - target) <= threshold }.first { it }
+                    }
+                    if (token != coolapkGeneration) return@launch
+                    pressJob?.cancelAndJoin()
+                    coroutineScope {
+                        launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
+                        launch { scaleXAnimation.animateTo(initialScale, scaleXAnimationSpec) }
+                        launch { scaleYAnimation.animateTo(initialScale, scaleYAnimationSpec) }
+                    }
+                }
+                launch { velocityLoop?.join() }
+            }
+            if (token != coolapkGeneration) return@launch
+            // 16.7 enforceIdleState: exact final state, guarded after every suspension.
+            valueAnimation.snapTo(target)
+            if (token != coolapkGeneration) return@launch
+            pressProgressAnimation.snapTo(0f)
+            if (token != coolapkGeneration) return@launch
+            scaleXAnimation.snapTo(initialScale)
+            if (token != coolapkGeneration) return@launch
+            scaleYAnimation.snapTo(initialScale)
+            if (token != coolapkGeneration) return@launch
+            deformationJob?.cancel()
+            deformationVelocity = 0f
+            deformationRate = 0f
+            deformationTarget = 0f
+            phase = Phase.Idle
+        }
+    }
+
+    private suspend fun animateCoolapkPosition(target: Float, token: Long, trackVelocity: Boolean) {
+        if (token != coolapkGeneration) return
+        valueAnimation.animateTo(target, valueAnimationSpec) {
+            if (trackVelocity && token == coolapkGeneration) {
+                velocityTracker.addPosition(velocityClock.elapsedNow().inWholeMilliseconds, Offset(value, 0f))
+                val range = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1f)
+                val sampled = velocityTracker.calculateVelocity().x / range
+                // 16.7 m9754 only writes the loop target: no launch/Animatable per frame.
+                deformationTarget = if (sampled.isFinite()) sampled else 0f
+            }
+        }
+        if (token == coolapkGeneration) {
+            deformationTarget = 0f
+        }
+    }
+
+    private fun startCoolapkVelocityLoop(token: Long, restart: Boolean = false): Job? {
+        if (token != coolapkGeneration) return null
+        if (!restart && deformationJob?.isActive == true) return deformationJob
+        val loopGeneration = ++deformationLoopGeneration
+        deformationJob?.cancel()
+        if ((animationScope.coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f) <= 0f) {
+            deformationVelocity = 0f
+            deformationRate = 0f
+            deformationTarget = 0f
+            deformationJob = null
+            return null
+        }
+        deformationJob = animationScope.launch {
+            try {
+                var previous = withFrameNanos { it }
+                while (isActive && token == coolapkGeneration && loopGeneration == deformationLoopGeneration) {
+                    val scale = currentCoroutineContext()[MotionDurationScale]?.scaleFactor ?: 1f
+                    if (!scale.isFinite() || scale <= 0f) break
+                    val now = withFrameNanos { it }
+                    if (token != coolapkGeneration || loopGeneration != deformationLoopGeneration) break
+                    val next = CoolapkMotionPhysics.step(
+                        deformationVelocity, deformationRate, deformationTarget,
+                        (now - previous) / 1_000_000_000f,
+                    )
+                    deformationVelocity = next.value
+                    deformationRate = next.velocity
+                    previous = now
+                    if (phase == Phase.Settling && deformationTarget == 0f &&
+                        abs(deformationVelocity) < CoolapkMotionPhysics.IdleThreshold &&
+                        abs(deformationRate) < CoolapkMotionPhysics.IdleThreshold) break
+                }
+            } finally {
+                if (token == coolapkGeneration && loopGeneration == deformationLoopGeneration) {
+                    deformationVelocity = 0f
+                    deformationRate = 0f
+                }
+            }
+        }
+        return deformationJob
     }
 }

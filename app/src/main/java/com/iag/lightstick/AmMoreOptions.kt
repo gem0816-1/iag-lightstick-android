@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -112,7 +113,8 @@ private fun GlassToggle(title: String, value: Boolean, onChange: (Boolean) -> Un
 @Composable
 fun AmMoreOptions(backdrop: Backdrop, visible: Boolean, settings: GlassSettings,
     onSettings: (GlassSettings) -> Unit, onGlassSettings: () -> Unit,
-    onSync: () -> Unit, onHelp: () -> Unit, onAbout: () -> Unit, onDismiss: () -> Unit) {
+    onSync: () -> Unit, onHelp: () -> Unit, onAbout: () -> Unit, onDismiss: () -> Unit,
+    onCheckUpdate: (() -> Unit)? = null) {
     AnimatedVisibility(visible, enter = fadeIn(LiquidMotion.enter()), exit = fadeOut(LiquidMotion.exit())) {
         Box(Modifier.fillMaxSize().clickable(interactionSource = null, indication = null, onClick = onDismiss)) {
             ReadableGlass(backdrop, Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 64.dp, end = 16.dp)
@@ -126,6 +128,7 @@ fun AmMoreOptions(backdrop: Backdrop, visible: Boolean, settings: GlassSettings,
                     MenuDivider()
                     MenuAction("刷新在线曲库", Icons.Outlined.Sync, onSync)
                     MenuAction("使用说明", Icons.AutoMirrored.Outlined.HelpOutline, onHelp)
+                    onCheckUpdate?.let { MenuAction("检查更新", Icons.Outlined.SystemUpdate, it) }
                     MenuAction("关于本 App", Icons.Outlined.Info, onAbout)
                 }
             }

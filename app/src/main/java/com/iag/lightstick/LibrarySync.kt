@@ -21,7 +21,7 @@ object LibrarySync {
     internal data class Prepared(val version: Int?, val entries: List<Entry>)
 
     internal fun prepare(body: String): Prepared {
-        require(body.trimStart().startsWith("{")) { "服务器返回网页，请上传 iag-lightapp/library.json" }
+        require(body.trimStart().startsWith("{")) { "曲库响应格式无效" }
         val root = JSONObject(body)
         val version = if (root.has("libraryVersion") && !root.isNull("libraryVersion")) root.getInt("libraryVersion") else null
         require(version == null || version >= 0) { "曲库版本无效" }
@@ -55,6 +55,7 @@ object LibrarySync {
             try {
                 val conn = URL(BuildConfig.LIGHTAPP_BASE_URL + "library.json").openConnection() as HttpURLConnection
                 connection = conn
+                conn.instanceFollowRedirects = false
                 conn.connectTimeout = 10_000
                 conn.readTimeout = 10_000
                 val status = conn.responseCode

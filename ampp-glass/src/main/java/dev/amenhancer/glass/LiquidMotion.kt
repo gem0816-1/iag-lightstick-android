@@ -5,8 +5,9 @@ import androidx.compose.animation.core.TweenSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 
-/** Shared motion roles. Parameters retain this project's existing Backdrop/AM springs;
- * Coolapk's packed business bytecode does NOT establish its numerical spring parameters.
+/** Shared motion roles. Navigation position/press and scale springs now match the recovered
+ * CoolApk 16.7.0 q59 defaults; the navigation's analytic deformation loop is separate.
+ * Player/artwork/button roles retain their existing host settings.
  * Compose supplies cancellation, frame timing and the system's MotionDurationScale.
  */
 object LiquidMotion {

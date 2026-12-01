@@ -14,6 +14,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -53,6 +54,7 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.BrightnessHigh
 import androidx.compose.material.icons.outlined.BrightnessLow
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.FastForward
 import androidx.compose.material.icons.outlined.FastRewind
 import androidx.compose.material.icons.outlined.FlashlightOn
@@ -280,7 +282,8 @@ private fun AmCard(backdrop: Backdrop, modifier: Modifier = Modifier, corner: Dp
 @Composable
 private fun AmCircleHeaderButton(backdrop: Backdrop, onClick: () -> Unit, modifier: Modifier = Modifier, icon: ImageVector) {
     AmGlassButton(backdrop, onClick, modifier.size(46.dp), shape = CircleShape, description = when (icon.name.substringAfterLast('.')) {
-        "MoreVert" -> "更多选项"; "PlaylistAdd" -> "导入工程"; "OndemandVideo" -> "打开关联视频"; else -> "更多操作"
+        "MoreVert" -> "更多选项"; "PlaylistAdd" -> "导入工程"; "OndemandVideo" -> "打开关联视频"
+        "CloudDownload" -> "云端工程"; else -> "更多操作"
     }) {
         AmIcon(icon, Modifier.size(22.dp))
     }
@@ -347,16 +350,17 @@ private fun AmTextButton(text: String, color: Color = AmBlue, modifier: Modifier
 
 /** 音量条样式滑条：灰轨道 + 黑色已填充段。 */
 @Composable
-internal fun AmSlider(value: Int, range: IntRange, onValueChange: (Int) -> Unit, modifier: Modifier = Modifier, tint: Color = AmInk, description: String = "亮度") {
+internal fun AmSlider(value: Int, range: IntRange, onValueChange: (Int) -> Unit, modifier: Modifier = Modifier, tint: Color = AmInk, description: String = "亮度", onFinished: (() -> Unit)? = null) {
     val trackColor = AmTrackRest
     val changeValue = rememberUpdatedState(onValueChange)
+    val finish = rememberUpdatedState(onFinished)
     val fraction = ((value - range.first).toFloat() / (range.last - range.first)).coerceIn(0f, 1f)
     Box(
         modifier
             .semantics {
                 contentDescription = description
                 progressBarRangeInfo = ProgressBarRangeInfo(value.toFloat(), range.first.toFloat()..range.last.toFloat(), (range.last - range.first - 1).coerceAtLeast(0))
-                setProgress { changeValue.value(it.roundToInt().coerceIn(range)); true }
+                setProgress { changeValue.value(it.roundToInt().coerceIn(range)); finish.value?.invoke(); true }
             }
             .fillMaxWidth()
             .height(36.dp)
@@ -365,14 +369,14 @@ internal fun AmSlider(value: Int, range: IntRange, onValueChange: (Int) -> Unit,
                     val progress = (x / size.width).coerceIn(0f, 1f)
                     changeValue.value((range.first + progress * (range.last - range.first)).roundToInt())
                 }
-                detectTapGestures { update(it.x) }
+                detectTapGestures { update(it.x); finish.value?.invoke() }
             }
             .pointerInput(range) {
                 fun update(x: Float) {
                     val progress = (x / size.width).coerceIn(0f, 1f)
                     changeValue.value((range.first + progress * (range.last - range.first)).roundToInt())
                 }
-                detectDragGestures(onDragStart = { update(it.x) }) { change, _ ->
+                detectDragGestures(onDragStart = { update(it.x) }, onDragEnd = { finish.value?.invoke() }, onDragCancel = { finish.value?.invoke() }) { change, _ ->
                     update(change.position.x)
                     change.consume()
                 }
@@ -522,13 +526,17 @@ fun AmStickHero(colorHex: String, modifier: Modifier = Modifier) {
 // ---------- 色轮 ----------
 
 @Composable
-private fun AmColorWheel(size: Dp, selectedColor: String, onColor: (String) -> Unit) {
+private fun AmColorWheel(size: Dp, selectedColor: String, onColor: (String) -> Unit,
+    onDragColor: (String) -> Unit, onDragFinished: () -> Unit) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val bitmap = remember(context) { BitmapFactory.decodeResource(context.resources, R.drawable.iag_color_wheel)?.asImageBitmap() }
     var marker by remember { mutableStateOf(Offset.Unspecified) }
     val sidePx = with(density) { size.toPx() }
-    fun select(offset: Offset) {
+    val tap = rememberUpdatedState(onColor)
+    val drag = rememberUpdatedState(onDragColor)
+    val finish = rememberUpdatedState(onDragFinished)
+    fun select(offset: Offset, dragging: Boolean = false) {
         val radius = sidePx / 2f
         val dx = offset.x - radius
         val dy = offset.y - radius
@@ -539,7 +547,8 @@ private fun AmColorWheel(size: Dp, selectedColor: String, onColor: (String) -> U
         val y = (offset.y / sidePx * image.height).toInt().coerceIn(0, image.height - 1)
         val pixel = image.asAndroidBitmap().getPixel(x, y)
         if (AndroidColor.alpha(pixel) > 0 && (pixel and 0x00FFFFFF) != 0x00FFFFFF) {
-            onColor("#%02X%02X%02X".format(AndroidColor.red(pixel), AndroidColor.green(pixel), AndroidColor.blue(pixel)))
+            val color = "#%02X%02X%02X".format(AndroidColor.red(pixel), AndroidColor.green(pixel), AndroidColor.blue(pixel))
+            if (dragging) drag.value(color) else tap.value(color)
         }
     }
     Box(
@@ -547,8 +556,9 @@ private fun AmColorWheel(size: Dp, selectedColor: String, onColor: (String) -> U
             .size(size)
             .pointerInput(bitmap) { detectTapGestures { select(it) } }
             .pointerInput(bitmap) {
-                detectDragGestures(onDragStart = { select(it) }) { change, _ ->
-                    select(change.position)
+                detectDragGestures(onDragStart = { select(it, true) },
+                    onDragEnd = { finish.value() }, onDragCancel = { finish.value() }) { change, _ ->
+                    select(change.position, true)
                     change.consume()
                 }
             },
@@ -855,6 +865,11 @@ fun AmControlPage(
     onMenu: () -> Unit,
     onOpenDevice: () -> Unit,
     bottomPadding: () -> Dp,
+    onDragColor: (String) -> Unit = onColor,
+    onColorDragFinished: () -> Unit = {},
+    onBrightnessFinished: () -> Unit = {},
+    presets: List<StickPreset> = emptyList(),
+    onPreset: (StickPreset) -> Unit = {},
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
         AmPageHeader(backdrop, "控制") {
@@ -878,7 +893,7 @@ fun AmControlPage(
         }
 
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AmColorWheel(150.dp, baseColor, onColor)
+            AmColorWheel(150.dp, baseColor, onColor, onDragColor, onColorDragFinished)
         }
         Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -907,6 +922,16 @@ fun AmControlPage(
         }
 
         Spacer(Modifier.height(14.dp))
+        if (presets.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                presets.forEach { preset ->
+                    AmGlassButton(backdrop, { onPreset(preset) }, shape = Capsule()) {
+                        AmText(preset.name, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), AmBody.copy(fontSize = 13.sp))
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(4 to "眨眼", 6 to "聚会", 7 to "七彩", 8 to "星空").forEach { (effect, label) ->
                 AmGlassButton(backdrop, { onMode(effect) }, Modifier.weight(1f), shape = Capsule(), tint = if (mode == effect) AmBlue else null) {
@@ -918,7 +943,7 @@ fun AmControlPage(
         Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             AmIcon(Icons.Outlined.BrightnessLow, Modifier.size(16.dp), tint = AmTertiary)
-            AmSlider(brightness, 15..100, onBrightness, Modifier.weight(1f).padding(horizontal = 10.dp))
+            AmSlider(brightness, 0..100, onBrightness, Modifier.weight(1f).padding(horizontal = 10.dp), onFinished = onBrightnessFinished)
             AmIcon(Icons.Outlined.BrightnessHigh, Modifier.size(19.dp), tint = AmSecondary)
         }
         AmBottomSpacer(bottomPadding)
@@ -943,6 +968,7 @@ fun AmLibraryPage(
     onFollowToggle: () -> Unit,
     onFollowOffset: (Long) -> Unit,
     onImport: () -> Unit,
+    onCloudArrangements: () -> Unit,
     onSelect: (String) -> Unit,
     onRowMenu: (StoredArrangement) -> Unit,
     onOpenVideo: () -> Unit,
@@ -955,6 +981,8 @@ fun AmLibraryPage(
     val selected = projects.firstOrNull { it.id == selectedId }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
         AmPageHeader(backdrop, "编排") {
+            AmCircleHeaderButton(backdrop, onCloudArrangements, icon = Icons.Outlined.CloudDownload)
+            Spacer(Modifier.width(8.dp))
             AmCircleHeaderButton(backdrop, onImport, icon = Icons.AutoMirrored.Outlined.PlaylistAdd)
         }
         message?.let {

@@ -330,14 +330,7 @@ object StageCompile {
     // ---------- 协议帧（与 blue.js / jiaoben.js frame() 一致） ----------
 
     fun frame(cmd: Int, data: List<Int>): ByteArray {
-        val prefix = ArrayList<Int>(5 + data.size)
-        prefix.add(0x5A); prefix.add(0xA5)
-        prefix.add(data.size + 1)
-        prefix.add(0x00)
-        prefix.add(cmd)
-        prefix.addAll(data)
-        val checksum = prefix.fold(0) { s, v -> (s + v) and 0xFF }
-        return ByteArray(prefix.size + 1) { i -> if (i < prefix.size) prefix[i].toByte() else checksum.toByte() }
+        return StickProtocol.buildFrame(cmd, data.map { it.toByte() }.toByteArray())
     }
 
     val OFF: ByteArray by lazy { frame(0x00, listOf(0)) }

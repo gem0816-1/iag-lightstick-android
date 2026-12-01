@@ -222,12 +222,16 @@ class ArrangementStorage internal constructor(private val directory: File) {
             }.getOrNull()
         }
 
-    fun importJson(json: String, requestId: String? = null): StoredArrangement = synchronized(LOCK) {
+    fun importJson(json: String, requestId: String? = null, replaceExisting: Boolean = false): StoredArrangement = synchronized(LOCK) {
         // A restored external-import request reuses its private ID, preventing rotation duplicates.
         if (requestId != null) require(requestId.matches(Regex("[0-9a-fA-F-]{36}"))) { "导入请求标识无效" }
         val id = requestId ?: UUID.randomUUID().toString()
         val target = File(directory, "$id.json")
-        if (requestId != null && target.exists()) return@synchronized decodeImport(target.readText(Charsets.UTF_8)).stored(id)
+        if (requestId != null && target.exists()) {
+            val existing = target.readText(Charsets.UTF_8)
+            if (!replaceExisting || json == existing) return@synchronized decodeImport(existing).stored(id)
+        }
+        // Validate a new cloud revision before replacing the previous offline copy.
         val parsed = decodeImport(json)
         AtomicFiles.text(target, json)
         parsed.stored(id)

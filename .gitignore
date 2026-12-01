@@ -16,3 +16,5 @@ local.properties
 /HANDOFF.md
 /am-reference-assets.json
 /app/src/main/java/com/iag/lightstick/glass/
+/backend/preset-admin-web/node_modules/
+/backend/preset-admin-web/dist/

@@ -12,6 +12,8 @@ import android.content.ClipData
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
+import android.location.LocationManager
+import android.provider.Settings
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -95,6 +97,20 @@ import kotlin.math.sin
 
 class MainActivity : AppCompatActivity() {
     private lateinit var controller: LightStickController
+    private lateinit var stickEffects: StickEffects
+    private val stickPresets = listOf(
+        StickPreset("应援橙", "#FF8C00", StickColorType.SOLID, 0),
+        StickPreset("心跳红", "#FF0000", StickColorType.BREATHE, 5),
+        StickPreset("闪光白", "#FFFFFF", StickColorType.FLASH, 3),
+        StickPreset("彩环", "#FF0000", StickColorType.RAINBOW, 500),
+        StickPreset("随机", "#000000", StickColorType.RANDOM, 0),
+    )
+    private val cloudClient by lazy { StickBackendClient(BuildConfig.IAG_CLOUD_BASE_URL, null) }
+    private var showAppUpdate by mutableStateOf(false)
+    private var showCloudArrangements by mutableStateOf(false)
+    private var cloudBusy by mutableStateOf(false)
+    private var cloudStatus by mutableStateOf("")
+    private var cloudProjects by mutableStateOf<List<CloudArrangement>>(emptyList())
 
     private var activeTab by mutableStateOf(0)
     private var deviceState by mutableStateOf(LightStickController.State.IDLE)
@@ -198,8 +214,8 @@ class MainActivity : AppCompatActivity() {
         Triple("白色", "#F4F6FF", "WHITE"),
     )
 
-    /** 官方七彩循环色表（palette.vue rainbowColors，1:1）。 */
-    private val rainbowColors = listOf("FF0000", "FF7F00", "FFFF00", "00FF00", "00FFFF", "0000FF", "8B00FF")
+    /** User-specified single-stick palette; the source app's fifth color differs. */
+    private val rainbowColors = StickEffects.RAINBOW_COLORS
 
     private val effectTicker = object : Runnable {
         override fun run() {
@@ -298,7 +314,7 @@ class MainActivity : AppCompatActivity() {
             selectedArrangementId = it.getString("projectId")
             arrangementPositionMs = it.getLong("position", 0L).coerceAtLeast(0L)
             selectedBaseColor = it.getString("baseColor")?.takeIf { color -> color.matches(Regex("#[0-9a-fA-F]{6}")) } ?: selectedBaseColor
-            brightness = it.getInt("brightness", 100).coerceIn(15, 100)
+            brightness = it.getInt("brightness", 100).coerceIn(0, 100)
             pendingCaptureMode = it.getString("captureMode") ?: CaptureService.MODE_MUSIC
             pendingFollowRefId = it.getString("followRef").orEmpty()
             pendingRecordRefId = it.getString("recordRef").orEmpty()
@@ -342,15 +358,42 @@ class MainActivity : AppCompatActivity() {
                             startArrangementForegroundService()
                             selectedArrangement()?.let { renderArrangementPosition(it, arrangementPositionMs, forceOutput = true) }
                         }
-                    } else if (state == LightStickController.State.CONNECTED && currentMode in 0..8 && currentMode != 1) {
-                        uiHandler.post {
-                            if (controller.state == LightStickController.State.CONNECTED && !musicActive) applyEffect(currentMode)
-                        }
+                    } else if (state == LightStickController.State.CONNECTED) {
+                        currentMode = 1
+                        setCurrentPreviewColor(StickProtocol.CONNECT_COLOR)
                     }
-                    if (state == LightStickController.State.DISCONNECTED && musicActive) stopMusicCapture(false)
+                    if (state == LightStickController.State.DISCONNECTED || state == LightStickController.State.IDLE) {
+                        if (::stickEffects.isInitialized) stickEffects.disconnect()
+                        effectHandler.removeCallbacks(effectTicker)
+                        if (musicActive) stopMusicCapture(false, restoreColor = false)
+                    }
                 }
             },
             { devices -> runOnUiThread { discoveredDevices = devices } },
+        )
+        stickEffects = StickEffects(
+            StickScheduler { milliseconds, action ->
+                val task = Runnable { action() }
+                effectHandler.postDelayed(task, milliseconds)
+                StickCancellation { effectHandler.removeCallbacks(task) }
+            },
+            { frame ->
+                if (frame.size >= 9 && frame[4].toInt() in 1..4) {
+                    setCurrentPreviewColor("#%02X%02X%02X".format(frame[5].toInt() and 255,
+                        frame[6].toInt() and 255, frame[7].toInt() and 255))
+                }
+                if (controller.state == LightStickController.State.CONNECTED) controller.sendRawFrame(frame)
+            }, selectedBaseColor, brightness,
+            onPresetChanged = { preset -> currentMode = when (preset.colorType) {
+                StickColorType.SOLID -> 1; StickColorType.RANDOM -> 2; StickColorType.FLASH -> 3
+                StickColorType.BREATHE -> 5; StickColorType.RAINBOW -> 7
+            } },
+            onManualOperation = {
+                stopArrangementForManualControl()
+                stopMusicCapture(false, restoreColor = false)
+                effectHandler.removeCallbacks(effectTicker)
+                controller.setKeepAlive(false)
+            },
         )
 
         ContextCompat.registerReceiver(this, captureReceiver, IntentFilter(CaptureService.ACTION_RESULT), ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -517,6 +560,11 @@ class MainActivity : AppCompatActivity() {
                             colors = colors,
                             onColor = ::setBaseColor,
                             onBrightness = ::updateColorBrightness,
+                            onDragColor = ::dragBaseColor,
+                            onColorDragFinished = { if (stickEffects.dragging) stickEffects.endColorDrag() },
+                            onBrightnessFinished = { stickEffects.setBrightness(brightness, finished = true) },
+                            presets = stickPresets,
+                            onPreset = ::selectStickPreset,
                             onMode = ::chooseEffect,
                             onMainToggle = ::onMainToggle,
                             onMenu = { showMenu = true },
@@ -538,6 +586,7 @@ class MainActivity : AppCompatActivity() {
                             onFollowToggle = ::onFollowToggle,
                             onFollowOffset = { delta -> followEngine?.let { followOffsetMs = it.adjustOffset(delta) } },
                             onImport = { importArrangementLauncher.launch(arrayOf("*/*")) },
+                            onCloudArrangements = ::openCloudArrangements,
                             onSelect = ::selectArrangement,
                             onRowMenu = { rowMenu = it },
                             onOpenVideo = ::openArrangementVideo,
@@ -570,6 +619,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+
+            } // Save each page independently; the dock keeps its animation scope across tabs.
 
             // AM++ smoothstep fade: blur the real content only behind the bottom controls.
             if (glassSettings.enabled) AmDockScrim(pageBackdrop, bottomPadding, Modifier.align(Alignment.BottomCenter))
@@ -608,7 +659,6 @@ class MainActivity : AppCompatActivity() {
             }
 
             }
-            }
             AmPlayerSheet(visible = nowPlayingExpanded && hasProject, origin = miniOrigin,
                 artworkOrigin = artworkOrigin, motion = playerMotion, colorHex = artworkColor,
                 playing = arrangementPlaying,
@@ -640,7 +690,16 @@ class MainActivity : AppCompatActivity() {
                 onHelp = { showMenu = false; showHelp = true },
                 onAbout = { showMenu = false; showSettings = true },
                 onDismiss = { showMenu = false },
+                onCheckUpdate = if (BuildConfig.DIRECT_APP_UPDATES) {
+                    { showMenu = false; showAppUpdate = true }
+                } else null,
             )
+            if (BuildConfig.DIRECT_APP_UPDATES) {
+                AppUpdateDialog(showAppUpdate, onDismiss = { showAppUpdate = false })
+            }
+            CloudArrangementPanel(showCloudArrangements, cloudBusy, cloudStatus, cloudProjects,
+                onRefresh = ::refreshCloudArrangements,
+                onDownload = ::downloadCloudArrangement, onDismiss = { showCloudArrangements = false })
             AmGlassSettingsPanel(pageBackdrop, showGlassSettings, glassSettings,
                 onSettings = { glassSettings = it.normalized() }, onDismiss = { showGlassSettings = false })
 
@@ -805,6 +864,51 @@ class MainActivity : AppCompatActivity() {
         catch (e: Exception) { arrangementMessage = "导入失败：${e.message}"; log(arrangementMessage!!) }
     }
 
+    private fun openCloudArrangements() {
+        showCloudArrangements = true
+        refreshCloudArrangements()
+    }
+
+    private fun refreshCloudArrangements() {
+        if (cloudBusy) return
+        cloudBusy = true
+        cloudStatus = "正在刷新…"
+        lifecycleScope.launch {
+            try {
+                cloudProjects = withContext(Dispatchers.IO) { cloudClient.cloudArrangements() }
+                cloudStatus = if (cloudProjects.isEmpty()) "云端还没有工程。" else "选择要下载的工程。"
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudStatus = cloudFailure("刷新失败", e) }
+            finally { cloudBusy = false }
+        }
+    }
+
+    private fun downloadCloudArrangement(project: CloudArrangement) {
+        if (cloudBusy) return
+        val started = documentOperation {
+            cloudBusy = true
+            cloudStatus = "正在下载「${project.name}」…"
+            try {
+                val imported = withContext(Dispatchers.IO) {
+                    arrangementStorage.importJson(cloudClient.downloadCloudArrangement(project.id), project.id, replaceExisting = true)
+                }
+                refreshArrangements(imported.id)
+                arrangementMessage = "已下载「${imported.arrangement.name}」，可离线使用"
+                showCloudArrangements = false
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { cloudStatus = cloudFailure("下载失败", e) }
+            finally { cloudBusy = false }
+        }
+        if (started == null) cloudStatus = "正在处理其他工程，请稍候再试。"
+    }
+
+    private fun cloudFailure(action: String, error: Exception): String {
+        if (error is StickBackendException && error.httpStatus == 404 && action == "下载失败") {
+            return "工程暂不可下载，请刷新列表。"
+        }
+        return "$action，请稍后重试。"
+    }
+
     private fun exportSelectedArrangement(uri: Uri, id: String? = selectedArrangementId) {
         val stored = arrangements.firstOrNull { it.id == id } ?: run { log("待导出的编排已不存在"); return }
         documentOperation {
@@ -876,6 +980,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playArrangement() {
+        if (::stickEffects.isInitialized) stickEffects.stop()
         val project = selectedArrangement() ?: run {
             log("请先导入 Resolve Cue 或灯光工程")
             return
@@ -958,6 +1063,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopArrangementForManualControl() {
+        if (::stickEffects.isInitialized) stickEffects.stop()
         if (arrangementPlaying || activeArrangementEventKey != null) stopArrangement()
     }
 
@@ -1158,22 +1264,33 @@ class MainActivity : AppCompatActivity() {
 
 
     private fun setBaseColor(hex: String) {
-        stopArrangementForManualControl()
-        selectedBaseColor = hex
-        stopMusicCapture(false)
-        applyEffect(1)
+        runCatching {
+            selectedBaseColor = StickProtocol.normalizeColor(hex)
+            currentMode = 1
+            stickEffects.setColor(selectedBaseColor)
+        }.onFailure { log(it.message ?: "颜色无效") }
     }
 
     private fun updateColorBrightness(value: Int) {
-        stopArrangementForManualControl()
-        brightness = value.coerceIn(15, 100)
-        stopMusicCapture(false)
-        applyEffect(1)
+        brightness = value.coerceIn(0, 100)
+        currentMode = 1
+        stickEffects.setBrightness(brightness, finished = false)
+        setCurrentPreviewColor(StickProtocol.scaleColor(selectedBaseColor, brightness))
+    }
+
+    private fun dragBaseColor(hex: String) {
+        selectedBaseColor = StickProtocol.normalizeColor(hex)
+        currentMode = 1
+        stickEffects.updateColorDrag(selectedBaseColor)
+        setCurrentPreviewColor(StickProtocol.scaleColor(selectedBaseColor, brightness))
+    }
+
+    private fun selectStickPreset(preset: StickPreset) {
+        runCatching { stickEffects.select(preset, stickPresets) }
+            .onFailure { log(it.message ?: "无法应用灯效") }
     }
 
     private fun chooseEffect(mode: Int) {
-        stopArrangementForManualControl()
-        stopMusicCapture(false)
         applyEffect(mode)
     }
 
@@ -1191,13 +1308,18 @@ class MainActivity : AppCompatActivity() {
     private fun connect(candidate: StickCandidate) = withBluetooth { controller.connect(candidate) }
 
     private fun disconnectDevice() {
-        stopMusicCapture(false)
+        stickEffects.disconnect()
+        stopMusicCapture(false, restoreColor = false)
         effectHandler.removeCallbacks(effectTicker)
         controller.disconnect()
     }
 
     private fun applyEffect(mode: Int) {
         effectHandler.removeCallbacks(effectTicker)
+        stickEffects.stop()
+        stopArrangementForManualControl()
+        stopMusicCapture(false, restoreColor = false)
+        controller.setKeepAlive(false)
         currentMode = mode
         when (mode) {
             0 -> {
@@ -1205,22 +1327,21 @@ class MainActivity : AppCompatActivity() {
                 if (controller.state == LightStickController.State.CONNECTED) controller.setColor(0, 0, 0, 0x04)
             }
             1 -> {
-                val color = scaleColor(selectedBaseColor, brightness / 100f)
-                setCurrentPreviewColor(color)
-                if (controller.state == LightStickController.State.CONNECTED) {
-                    controller.setColor(colorComponent(color, 0), colorComponent(color, 2), colorComponent(color, 4))
-                    controller.setKeepAlive(true)
-                }
+                stickEffects.restore(selectedBaseColor, brightness)
+                stickEffects.setColor(selectedBaseColor)
             }
             2 -> {
-                effectTick = 0
-                if (controller.state == LightStickController.State.CONNECTED) controller.setKeepAlive(true)
-                effectTicker.run()
+                selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.RANDOM }
+                    ?: StickPreset("随机", "#000000", StickColorType.RANDOM))
             }
-            3 -> applyHardwareEffect(0x03, 10)
+            3 -> selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.FLASH }
+                ?: StickPreset("闪烁", selectedBaseColor, StickColorType.FLASH, 10))
             4 -> applyHardwareEffect(0x03, 6)
-            5 -> applyHardwareEffect(0x04, 5)
-            in 6..8 -> {
+            5 -> selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.BREATHE }
+                ?: StickPreset("呼吸", selectedBaseColor, StickColorType.BREATHE, 5))
+            7 -> selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.RAINBOW }
+                ?: StickPreset("彩环", selectedBaseColor, StickColorType.RAINBOW, 500))
+            6, 8 -> {
                 effectTick = 0
                 if (controller.state == LightStickController.State.CONNECTED) controller.setKeepAlive(true)
                 effectTicker.run()
@@ -1229,12 +1350,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyHardwareEffect(command: Int, frequency: Int) {
-        val color = scaleColor(selectedBaseColor, brightness / 100f)
+        val color = StickProtocol.normalizeColor(selectedBaseColor)
         setCurrentPreviewColor(color)
         if (controller.state == LightStickController.State.CONNECTED) controller.setHardwareEffect(command, color, frequency)
     }
 
-    /** 官方灯效机制 1:1：软件效果只用 setColor（保活帧承载），颜色取官方 rainbowColors。 */
+    /** Existing extra single-stick patterns; the preset buttons use StickEffects independently. */
     private fun renderEffect(mode: Int, tick: Int, baseColor: String): String = when (mode) {
         2 -> rainbowColors.random()
         6, 7 -> rainbowColors[tick % rainbowColors.size]
@@ -1285,7 +1406,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun stopMusicCapture(userAction: Boolean) {
+    private fun stopMusicCapture(userAction: Boolean, restoreColor: Boolean = true) {
         if (!musicActive) return
         musicActive = false
         captureSessionId = null
@@ -1295,7 +1416,7 @@ class MainActivity : AppCompatActivity() {
             currentMode = 1
             val color = scaleColor(selectedBaseColor, brightness / 100f)
             setCurrentPreviewColor(color)
-            if (controller.state == LightStickController.State.CONNECTED) controller.setColorHex(color)
+            if (restoreColor && controller.state == LightStickController.State.CONNECTED) controller.setColorHex(color)
         }
         if (userAction) log("音乐调光已停止")
     }
@@ -1385,6 +1506,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startFollow() {
+        stickEffects.stop(); effectHandler.removeCallbacks(effectTicker)
         val project = selectedArrangement() ?: run {
             log("请先选择灯光工程")
             return
@@ -1435,6 +1557,7 @@ class MainActivity : AppCompatActivity() {
     /** 手动对齐跟随（无指纹库降级）：武装监听，视频出声瞬间从当前进度开始外推。 */
     /** 参考指纹录制：把工程视频在 B 站完整播放一遍，录下 IAGREF1；之后跟随升级为自动对齐（可拖动）。 */
     private fun startRecordRef(stored: StoredArrangement) {
+        stickEffects.stop(); effectHandler.removeCallbacks(effectTicker)
         selectArrangement(stored.id)
         if (followActive) stopFollowCapture()
         if (musicActive) stopMusicCapture(false)
@@ -1529,16 +1652,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun withBluetooth(action: () -> Unit) {
         val permissions = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT < 31) {
-            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION)
             }
-        } else {
             listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
                 .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
                 .forEach(permissions::add)
         }
         requestPermissionsOrContinue(permissions) {
+            val location = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            val locationEnabled = if (Build.VERSION.SDK_INT >= 28) location?.isLocationEnabled == true
+                else location?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true || location?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+            if (!locationEnabled) {
+                log("请开启定位服务后重新搜索")
+                runCatching { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                return@requestPermissionsOrContinue
+            }
             val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
             if (adapter == null) {
                 log("手机不支持蓝牙")
@@ -1629,6 +1762,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (::stickEffects.isInitialized) stickEffects.disconnect()
         incomingImportJob?.cancel()
         arrangementPlaying = false
         uiHandler.removeCallbacks(arrangementTicker)

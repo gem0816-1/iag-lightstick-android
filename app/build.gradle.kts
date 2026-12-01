@@ -13,9 +13,13 @@ android {
         applicationId = "com.iag.lightstick"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "0.9.21"
-        buildConfigField("String", "LIGHTAPP_BASE_URL", "\"https://iag-lightstick-download.pages.dev/\"")
+        versionCode = 43
+        versionName = "0.9.33"
+        val publicOrigin = "https://iag-lightstick-download.pages.dev"
+        buildConfigField("String", "LIGHTAPP_BASE_URL", "\"$publicOrigin/\"")
+        buildConfigField("String", "IAG_CLOUD_BASE_URL", "\"$publicOrigin/\"")
+        buildConfigField("String", "IAG_UPDATE_BASE_URL", "\"$publicOrigin/app/\"")
+        buildConfigField("boolean", "DIRECT_APP_UPDATES", "false")
     }
 
     buildFeatures {
@@ -28,6 +32,11 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+        create("direct") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+            buildConfigField("boolean", "DIRECT_APP_UPDATES", "true")
         }
     }
 

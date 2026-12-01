@@ -1,16 +1,18 @@
 {
-  "date": "2026-11-07",
-  "variant": "public source snapshot based on v0.9.21/code31",
-  "build": "BUILD SUCCESSFUL in 2m 28s; 193 actionable tasks: 193 executed",
+  "date": "2026-12-01",
+  "versionName": "0.9.33",
+  "versionCode": 43,
+  "build": "BUILD SUCCESSFUL in 4m 46s",
+  "tasks": "245 actionable tasks: 245 executed",
   "tests": {
     "app": {
-      "tests": 72,
+      "tests": 120,
       "failures": 0,
       "errors": 0,
       "skipped": 0
     },
     "ampp-glass": {
-      "tests": 61,
+      "tests": 92,
       "failures": 0,
       "errors": 0,
       "skipped": 0
@@ -18,52 +20,52 @@
   },
   "lint": {
     "debug": {
-      "warning": 22,
+      "error": 0,
+      "warning": 21,
       "note": 7
     },
     "release": {
-      "warning": 22,
+      "error": 0,
+      "warning": 23,
+      "note": 7
+    },
+    "direct": {
+      "error": 0,
+      "warning": 21,
       "note": 7
     }
   },
+  "backendTests": 37,
+  "backendBrowser": "HTTPS login, two layouts, notes persisted, signed upload and archived APK download",
+  "nativeLibraries16kStatic": [
+    "base/lib/arm64-v8a/libandroidx.graphics.path.so",
+    "base/lib/armeabi-v7a/libandroidx.graphics.path.so",
+    "base/lib/x86/libandroidx.graphics.path.so",
+    "base/lib/x86_64/libandroidx.graphics.path.so"
+  ],
+  "aabSigned": false,
   "artifacts": [
     {
-      "path": "apk/debug/app-debug.apk",
-      "bytes": 17971316,
-      "sha256": "51ee4f86f112f022d8476b05e472146affb344e1c3461b88cdda8df8df73c929"
+      "file": "apk/debug/app-debug.apk",
+      "bytes": 18070168,
+      "sha256": "489939c75f413c0cbe19eace2ae04f2f7ec44a1d147754f8a4638c381f7ba1db"
     },
     {
-      "path": "apk/release/app-release-unsigned.apk",
-      "bytes": 1726279,
-      "sha256": "e3332e21ecb0341895d9b9addd383228e442efd7bdcae82582ab6bb0a383a1ca"
+      "file": "apk/release/app-release-unsigned.apk",
+      "bytes": 1775475,
+      "sha256": "ed433a0f5df2883158fbb688d8b073ffe311c33db2ac0638b2e5378045ad3d43"
     },
     {
-      "path": "bundle/release/app-release.aab",
-      "bytes": 3728355,
-      "sha256": "c2ab111e7bac33948e5cbf9fb0f829da3dfc73116394169fa36d7adcb3fb29af"
+      "file": "apk/direct/app-direct-unsigned.apk",
+      "bytes": 1792319,
+      "sha256": "2b3abed6e31f43bd823b63a5d508f49d9b11e4270fbc4160d5d0966bd2c1df4f"
+    },
+    {
+      "file": "bundle/release/app-release.aab",
+      "bytes": 3901852,
+      "sha256": "bbf128cd9a0e169b195136bbd65ab3fbfd6932679c3d6abac0a874de166f370b"
     }
   ],
-  "native": [
-    {
-      "path": "base/lib/arm64-v8a/libandroidx.graphics.path.so",
-      "compatible_16k_static": true
-    },
-    {
-      "path": "base/lib/armeabi-v7a/libandroidx.graphics.path.so",
-      "compatible_16k_static": true
-    },
-    {
-      "path": "base/lib/x86/libandroidx.graphics.path.so",
-      "compatible_16k_static": true
-    },
-    {
-      "path": "base/lib/x86_64/libandroidx.graphics.path.so",
-      "compatible_16k_static": true
-    }
-  ],
-  "aab_page_alignment_16k": true,
-  "aab_signature_entries": [],
-  "example_parser_probe": "PASS: real Kotlin parser, 3 events and 0/1000/2000/3000ms boundaries",
-  "device_tests": "未执行：adb devices -l 无在线设备",
-  "play_console": "未执行；正式签名、隐私与外部发布条件仍缺失"
+  "deviceTests": "未执行",
+  "playConsole": "未执行"
 }

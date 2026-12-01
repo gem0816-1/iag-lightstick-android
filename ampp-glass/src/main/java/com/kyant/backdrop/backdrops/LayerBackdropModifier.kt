@@ -10,15 +10,16 @@ import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.platform.InspectorInfo
 import com.kyant.backdrop.internal.recordLayer
 
-fun Modifier.layerBackdrop(backdrop: LayerBackdrop): Modifier =
-    this then LayerBackdropElement(backdrop)
+fun Modifier.layerBackdrop(backdrop: LayerBackdrop, recordOnly: Boolean = false): Modifier =
+    this then LayerBackdropElement(backdrop, recordOnly)
 
 private class LayerBackdropElement(
-    val backdrop: LayerBackdrop
+    val backdrop: LayerBackdrop,
+    val recordOnly: Boolean,
 ) : ModifierNodeElement<LayerBackdropNode>() {
 
     override fun create(): LayerBackdropNode {
-        return LayerBackdropNode(backdrop)
+        return LayerBackdropNode(backdrop, recordOnly)
     }
 
     override fun update(node: LayerBackdropNode) {
@@ -26,6 +27,7 @@ private class LayerBackdropElement(
             node.backdrop.layerCoordinates = null
             node.backdrop = backdrop
         }
+        node.recordOnly = recordOnly
         node.invalidateDraw()
     }
 
@@ -38,22 +40,23 @@ private class LayerBackdropElement(
         if (this === other) return true
         if (other !is LayerBackdropElement) return false
 
-        if (backdrop != other.backdrop) return false
+        if (backdrop != other.backdrop || recordOnly != other.recordOnly) return false
 
         return true
     }
 
     override fun hashCode(): Int {
-        return backdrop.hashCode()
+        return backdrop.hashCode() * 31 + recordOnly.hashCode()
     }
 }
 
 private class LayerBackdropNode(
-    var backdrop: LayerBackdrop
+    var backdrop: LayerBackdrop,
+    var recordOnly: Boolean,
 ) : DrawModifierNode, GlobalPositionAwareModifierNode, Modifier.Node() {
 
     override fun ContentDrawScope.draw() {
-        drawContent()
+        if (!recordOnly) drawContent()
         recordLayer(backdrop.graphicsLayer) { backdrop.onDraw(this@draw) }
     }
 

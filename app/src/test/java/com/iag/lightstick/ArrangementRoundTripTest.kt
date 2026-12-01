@@ -104,6 +104,29 @@ class ArrangementRoundTripTest {
         assertEquals(1, store.list().size)
     }
 
+    @Test fun explicitlyDownloadingACloudRevisionReplacesOnlyTheValidatedCopy() {
+        val store = ArrangementStorage(folder.root)
+        val id = "aaaaaaaa-bbbb-cccc-dddd-eeeeffff0002"
+        fun cloud(name: String, color: String) = """
+            {"version":1,"fps":{"numerator":30,"denominator":1},"timeline_name":"$name",
+             "duration_frames":30,"cues":[{"start_frame":0,"end_frame":30,"mode":"solid","color":"$color"}]}
+        """.trimIndent()
+        val original = cloud("before", "#FF0000")
+        val revision = cloud("after", "#00FF00")
+
+        store.importJson(original, id, replaceExisting = true)
+        assertEquals("before", store.importJson(revision, id).arrangement.name)
+        val updated = store.importJson(revision, id, replaceExisting = true)
+        assertEquals(id, updated.id)
+        assertEquals("after", updated.arrangement.name)
+        assertEquals(revision, store.rawJson(id))
+        assertThrows(IllegalStateException::class.java) {
+            store.importJson("{broken}", id, replaceExisting = true)
+        }
+        assertEquals(revision, store.rawJson(id))
+        assertEquals(listOf(id), store.list().map { it.id })
+    }
+
     @Test fun completeMixedLibraryIsValidatedWithoutLosingNativeFields() {
         val body = JSONObject().put("libraryVersion", 4).put("arrangements", JSONArray()
             .put(project().put("reference", reference())).put(rrnn())).toString()

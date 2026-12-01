@@ -6,7 +6,7 @@ IAG Light Stick 是一款 Android 荧光棒工具，提供 BLE 设备连接、�
 
 界面使用 Kotlin 与 Jetpack Compose，包含控制、编排、律动、设备四页，以及迷你播放器、展开播放器和可调节的液态玻璃底栏。玻璃模块移植自开源 AM++ / Backdrop，并保留其来源与许可证。
 
-当前源码基线为 **v0.9.21 / versionCode 31**，支持 **Android 8.0 / API 26 及以上**；系统音频捕获需要 **Android 10 / API 29 及以上**。本仓库是公开整理版：替换了原工作副本中来源未核定的图片及播放器图标，移除了固定测试设备地址和未使用的旧移植文件。它与历史测试 APK 的资源和显示名称不同，应用 ID、工程格式与既有 BLE 指令保持不变。
+当前源码基线为 **v0.9.33 / versionCode 43**。手机支持 Android 8.0（API 26）及以上，系统音频捕获需要 Android 10（API 29）及以上。公开源码使用原创几何图稿和现有开源玻璃组件。
 
 **当前版本的实机兼容性、真实荧光棒效果和音频捕获仍未验收。** JVM 测试与构建成功不能替代这些结果，也不代表通过 Google Play 审核。
 
@@ -16,6 +16,9 @@ IAG Light Stick 是一款 Android 荧光棒工具，提供 BLE 设备连接、�
 | --- | --- |
 | 控制 | 颜色选择、亮度、常亮/关闭/闪烁/呼吸等灯效，以及灯光预览 |
 | 编排 | 导入、保存、播放、暂停、定位、导出和分享编排；支持轨道优先级与时间轴 |
+| 云端编排 | 在手机刷新并下载已公开的工程，下载后可离线播放 |
+| 检查更新 | 直装版可检查新版本，核对安装包后调用系统安装器 |
+| 网页后台 | 左栏管理云端编排，右栏管理 App 版本、上传签名 APK、下载历史包和编辑备注 |
 | Resolve 文件衔接 | 导入 Cue JSON，保留帧率、灯效参数及原始工程内容；可导出返回电脑继续编辑 |
 | 律动 | 用户授权后读取系统正在播放的媒体音频，按电平控制灯光；不使用麦克风作为音源 |
 | 指纹跟随 | 录制或使用参考指纹匹配视频音频；无参考时可从当前进度手动跟随 |
@@ -35,7 +38,9 @@ IAG Light Stick 是一款 Android 荧光棒工具，提供 BLE 设备连接、�
 
 ### 获取与安装
 
-目前以源码形式提供，不将历史 APK 作为公开整理版的安装包。克隆后使用 Android Studio 打开仓库根目录，或在已配置 JDK 与 Android SDK 的终端构建：
+已有直装版可从 App 菜单检查更新。首次安装可使用公开下载页提供的签名 APK。 [下载 IAG 直装版](https://iag-lightstick-download.pages.dev/)
+
+开发者可以在 Android Studio 打开克隆后的仓库，或在配置了 JDK 与 Android SDK 的终端构建：
 
 ```powershell
 git clone https://github.com/gem0816-1/iag-lightstick-android.git
@@ -47,7 +52,7 @@ Debug APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。可复制到手�
 
 ### 导入与播放工程
 
-1. 从桌面编排器保存 `.iaglight`，或准备 RRNN JSON / Resolve Cue JSON。
+1. 从编排器导出 `.iagcue.json`，或准备 `.iaglight`、RRNN JSON 或 Resolve Cue JSON。
 2. 将文件复制到手机，在“编排”页导入；也可尝试通过系统“打开方式”或分享入口交给本应用。
 3. 导入时校验格式、轨道、颜色与时间边界；无效输入不会覆盖已有有效工程。
 4. 连接兼容的荧光棒后播放；暂停、定位或停止通过现有控制层更新灯效。
@@ -55,16 +60,18 @@ Debug APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。可复制到手�
 
 示例见 [examples/basic.iaglight](examples/basic.iaglight)。示例只含简单颜色事件，不包含歌曲音频、演唱会场控数据或参考指纹。
 
+公开工程可在手机的「编排 → 云端工程」里刷新并选择下载。下载同一工程的新内容时，会更新原来的本地副本。 [打开网页编排器](https://gem0816-1.github.io/iag-lighting-arranger/)
+
 ## 构建与测试
 
 已核验的工具链：**JDK 21、Gradle Wrapper 9.7.1、AGP 9.3.2、Kotlin/Compose 插件 2.4.10**。编译目标 API 37，`targetSdk=36`、`minSdk=26`，Java/Kotlin 字节码目标 17。保留项目的既有工具链组合，未迁移 AGP 内置 Kotlin。
 
 通过 Android Studio 配置 Android SDK 37 与 Build Tools 37.0.0；也可设置 `ANDROID_HOME`，或在本机创建 `local.properties` 指定 `sdk.dir`。不要提交个人 SDK 路径、签名密钥和密码。首次构建需要网络下载对应的 Wrapper 与依赖，依赖缓存齐全后可加 `--offline`。
 
-在 PowerShell 中运行：
+完整测试包含 Kotlin 与 Python 后端的集成用例，需要 Python 3.11 或更高版本。可以通过 `IAG_TEST_PYTHON` 指定 Python 路径。在 PowerShell 中运行：
 
 ```powershell
-.\gradlew.bat :app:assembleDebug :app:assembleRelease :app:bundleRelease :app:testDebugUnitTest :ampp-glass:testDebugUnitTest :app:lintDebug :app:lintRelease -I tools/play-bundle-check.init.gradle checkPlayBundle --console=plain
+.\gradlew.bat :app:assembleDebug :app:assembleRelease :app:assembleDirect :app:bundleRelease :app:testDebugUnitTest :ampp-glass:testDebugUnitTest :app:lintDebug :app:lintRelease :app:lintDirect -I tools/play-bundle-check.init.gradle checkPlayBundle --console=plain
 ```
 
 Linux/macOS 将 `.\gradlew.bat` 换成 `./gradlew`。`checkPlayBundle` 复用 AGP 的 bundletool 检查 AAB 结构及 Manifest/config，不签名、不上传。
@@ -72,9 +79,12 @@ Linux/macOS 将 `.\gradlew.bat` 换成 `./gradlew`。`checkPlayBundle` 复用 AG
 - 单元测试：`app/build/test-results/testDebugUnitTest/` 与 `ampp-glass/build/test-results/testDebugUnitTest/`。
 - Lint：`app/build/reports/lint-results-debug.html`、`lint-results-release.html`。
 - Release AAB：`app/build/outputs/bundle/release/app-release.aab`，当前未配置正式上传签名。
+- Direct APK：`app/build/outputs/apk/direct/`。自行打包后须用自己的签名，覆盖安装要求与已安装版本用相同的签名。
 - R8 mapping：`app/build/outputs/mapping/release/`，按工件内部归档。
 
 实际验证范围和公开整理版结果见 [docs/VALIDATION.md](docs/VALIDATION.md)。签名、公开隐私政策、Data safety、账号与设备验收等发布条件仍未完成，当前不提供 Play 上架承诺。
+
+在电脑启动两栏后台和运行后端测试的步骤见 [后台使用说明](backend/README.md)。
 
 ## 目录结构
 
@@ -91,6 +101,7 @@ Linux/macOS 将 `.\gradlew.bat` 换成 `./gradlew`。`checkPlayBundle` 复用 AG
 │   ├── src/main/res/            # 原创几何图片、图标与 Android 资源
 │   └── src/test/               # 数据边界、格式与播放策略等 JVM 测试
 ├── ampp-glass/                  # AM++ / Backdrop 玻璃移植与测试
+├── backend/                    # Python、SQLite 与 Ant Design 管理后台
 ├── docs/
 │   ├── VALIDATION.md           # 实际验证结果与未执行项
 │   └── public-assets.json      # 新图稿来源与 SHA256
@@ -106,10 +117,10 @@ Linux/macOS 将 `.\gradlew.bat` 换成 `./gradlew`。`checkPlayBundle` 复用 AG
 - **玻璃设置**：保存到本机 SharedPreferences，可在外观入口调整；关闭玻璃不清除已调参数。
 - **备份与迁移规则**：只包含 `arrangements/` 和 `glass.xml`；独立指纹与在线曲库版本不在白名单中，工程原文内嵌的 reference 仍保留。真实系统恢复尚未验证。
 - **系统播放音频**：用户每次启动时授权，PCM 在本机处理，参考指纹可保存在应用私有目录；现有代码没有上传录音、工程或设备列表的请求体。
-- **在线曲库**：默认向 `https://iag-lightstick-download.pages.dev/library.json` 发起 HTTPS 请求。服务端能接触 IP 与请求头，日志保留和运营信息仍需由服务运营方核实。
+- **云端工程、在线曲库和更新**通过公开 Pages 入口发起 HTTPS 请求。手机选择工程后才下载到本地。后台备注只供拥有发布权限的管理员查看。
 - **蓝牙与通知**：依系统版本请求扫描/连接权限；编排播放和音频捕获使用相应前台服务。授权拒绝、撤销与后台流程仍待实机验收。
 
-应用没有登录、支付、广告或分析 SDK。这里的数据流说明用于介绍现有实现，不能代替正式发布所需的隐私政策及 Console 声明。
+手机客户端可免登录使用。后台管理需要事先创建的管理员账号。
 
 ## 常见问题
 
@@ -121,7 +132,6 @@ Linux/macOS 将 `.\gradlew.bat` 换成 `./gradlew`。`checkPlayBundle` 复用 AG
 | 导入失败 | 检查格式、引用轨道、颜色与时间边界；新外部导入上限 4MiB。先备份原文件，不要覆盖现有工程。 |
 | 工程提示无法读取 | 原文件仍保留；恢复/修复或导出损坏文件的专用流程尚未完成。 |
 | 安装报签名不一致 | 本地构建使用自己的 debug 密钥，未必与历史 APK 同签名；先保存数据并核对证书，不通过直接卸载规避。 |
-| 玻璃效果与参考不完全一致 | 当前 JVM 测试不绘制画面，原版 spring 数值尚未完整恢复，同设备视觉与触感对比未执行。 |
 | AAB 构建成功能否直接上架 | 当前 AAB 未配置正式签名，账号、隐私、资料与设备验收仍缺失；结构校验不能代替 Play 审核。 |
 
 ## 开发与反馈
@@ -134,7 +144,7 @@ Linux/macOS 将 `.\gradlew.bat` 换成 `./gradlew`。`checkPlayBundle` 复用 AG
 
 反馈请提供源码提交或版本号、手机型号、Android/ROM 版本、荧光棒型号、复现步骤、错误信息和实际测试结果。分享日志或截图前去掉个人设备地址、序列号与授权信息。没有运行的测试请注明“未执行”。
 
-新图稿已包含在仓库中，构建 Android App 不需要 Python。需要重新生成图片时，运行 `python tools/generate_public_assets.py`，此开发辅助脚本使用 Pillow。
+新图稿已包含在仓库中。需要重新生成图片时，运行 `python tools/generate_public_assets.py`。此开发辅助脚本使用 Pillow。
 
 ## 第三方项目与许可
 

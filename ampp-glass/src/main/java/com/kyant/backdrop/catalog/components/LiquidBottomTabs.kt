@@ -17,10 +17,14 @@
 package com.kyant.backdrop.catalog.components
 
 import dev.amenhancer.glass.LiquidMotion
+import dev.amenhancer.glass.NavigationGestureSession
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -57,6 +61,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
@@ -64,9 +70,15 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastFirstOrNull
@@ -81,6 +93,8 @@ import com.kyant.backdrop.catalog.utils.InteractiveHighlight
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import dev.amenhancer.glass.GlassPolicy
+import dev.amenhancer.glass.NavigationGlass
+import dev.amenhancer.glass.CoolapkNavigationPolicy
 import dev.amenhancer.glass.collapseSize
 import dev.amenhancer.glass.collapseAlpha
 import dev.amenhancer.glass.GlassCollapseShapes
@@ -91,7 +105,6 @@ import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sign
@@ -105,6 +118,8 @@ fun LiquidBottomTabs(
     modifier: Modifier = Modifier,
     accentOverride: Color = Color.Unspecified,
     onSelectedTabClick: ((Int) -> Unit)? = null,
+    /** Changes only for accessibility actions, including reselecting the confirmed tab. */
+    semanticSelectionRevision: Int = 0,
     isTabEnabled: (Int) -> Boolean = { true },
     panelHeight: androidx.compose.ui.unit.Dp = 64f.dp,
     panelBlur: androidx.compose.ui.unit.Dp = GlassPolicy.PANEL_BLUR_DP.dp,
@@ -128,6 +143,10 @@ fun LiquidBottomTabs(
     optimizeCollapseRendering: Boolean = false,
     /** AM++: optional equivalent content for the semantically hidden refraction source only. */
     refractionContent: (@Composable RowScope.() -> Unit)? = null,
+    surfaceColor: Color = Color.Unspecified,
+    useNativeEffects: Boolean = true,
+    motionEnabled: Boolean = true,
+    unfilteredForeground: Boolean = false,
     content: @Composable RowScope.() -> Unit
 ) {
     // AM++: preserve Apple's reselect action without changing drag/animation behavior.
@@ -137,14 +156,16 @@ fun LiquidBottomTabs(
     val accentColor = if (accentOverride != Color.Unspecified) accentOverride else
         if (isLightTheme) Color(0xFF0088FF)
         else Color(0xFF0091FF)
-    val containerColor =
+    val containerColor = if (surfaceColor != Color.Unspecified) surfaceColor else
         if (isLightTheme) Color(0xFFFAFAFA).copy(0.4f)
         else Color(0xFF121212).copy(0.4f)
 
-    val tabsBackdrop = rememberLayerBackdrop()
+    // Opaque labels need no refraction source or extra graphics layer.
+    val tabsBackdrop = if (!unfilteredForeground && useNativeEffects) rememberLayerBackdrop() else null
+    val liveMotion = rememberUpdatedState(motionEnabled)
 
     val density = LocalDensity.current
-    val material = if (optimizeCollapseRendering) {
+    val material = if (useNativeEffects) {
         val radiusPx = with(density) { panelBlur.toPx() }
         remember(radiusPx) { VibrantBlur(radiusPx) }
     } else null
@@ -156,6 +177,7 @@ fun LiquidBottomTabs(
     // AM++: the squeeze nudge is read by both the panel layer and the highlight, so it lives
     // in one place and is evaluated against whichever width is being drawn.
     fun squeezeOffset(width: Float): Float {
+        if (!liveMotion.value) return 0f
         if (!width.isFinite() || width <= 0f) return 0f
         val fraction = (offsetAnimation.value / width).fastCoerceIn(-1f, 1f)
         return squeeze * fraction.sign * EaseOut.transform(abs(fraction))
@@ -167,13 +189,13 @@ fun LiquidBottomTabs(
     val highlightAnchor = remember { PillCentre() }
     val freeDragBridge = remember { FreeDragBridge() }
 
-    val interactiveHighlight = remember(animationScope, optimizeCollapseRendering) {
-        InteractiveHighlight(
+    val interactiveHighlight = remember(animationScope, optimizeCollapseRendering, unfilteredForeground) {
+        if (unfilteredForeground) null else InteractiveHighlight(
             animationScope = animationScope,
             position = { size, _ -> Offset(highlightAnchor.x(), size.height / 2f) },
             // Clipped to the capsule the glass draws, so the press glow stays round on the
             // withdrawn 43dp circle.
-            shape = GlassCollapseShapes.capsule(optimizeCollapseRendering),
+            shape = NavigationGlass.Shape,
         )
     }
 
@@ -208,7 +230,8 @@ fun LiquidBottomTabs(
         // AM++ scroll collapse. The unclamped value drives geometry so the expand spring's
         // overshoot stays visible; the clamped value drives alpha and input gating, where a
         // value outside [0, 1] would be invalid.
-        val expandedWidthPx = constraints.maxWidth.toFloat()
+        val availableWidthPx = constraints.maxWidth.toFloat()
+        val expandedWidthPx = minOf(availableWidthPx, CoolapkNavigationPolicy.MaxWidthDp * density.density)
         val expandedPanelHeightPx = with(density) { panelHeight.toPx() }
         val controlPx = with(density) { dev.amenhancer.glass.GlassBarCollapsePolicy.CONTROL_DP.dp.toPx() }
         // The panel's width, height and bottom-anchored placement come from the shared entry point,
@@ -235,10 +258,11 @@ fun LiquidBottomTabs(
             val compactContentAlpha = dev.amenhancer.glass.GlassBarCollapsePolicy.compactContentAlpha(progress)
             val geometry = dev.amenhancer.glass.GlassTabGeometry(restingWidthPx, panelInset, leadingPx, tabsCount)
             return CollapseFrame(progress, controls, restingWidthPx, geometry, collapseDropPx,
-                expandedContentAlpha, compactContentAlpha)
+                expandedContentAlpha, compactContentAlpha,
+                (availableWidthPx - expandedWidthPx) / 2f * (1f - dev.amenhancer.glass.GlassBarCollapsePolicy.progress(progress)))
         }
         val readFrame: () -> CollapseFrame = if (optimizeCollapseRendering) {
-            val state = remember(expandedWidthPx, expandedPanelHeightPx, density, tabsCount,
+            val state = remember(availableWidthPx, expandedWidthPx, expandedPanelHeightPx, density, tabsCount,
                 leadingPx, collapseReboundScale, expandReboundScale) {
                 derivedStateOf { frame(collapseProgressState.value()) }
             }
@@ -263,18 +287,18 @@ fun LiquidBottomTabs(
             (expandedWidthPx + dev.amenhancer.glass.GlassBarCollapsePolicy.GAP_DP * density.density).fastRoundToInt(),
             expandedPanelHeightPx.fastRoundToInt(),
         ) else IntSize.Zero
-        val refractionLayerSize = if (reserveLayer) IntSize(
+        val refractionLayerSize = if (reserveLayer && !unfilteredForeground) IntSize(
             panelLayerSize.width,
             (expandedPanelHeightPx - 8f * density.density).fastRoundToInt().coerceAtLeast(0),
         ) else IntSize.Zero
-        val selectionLayerSize = if (reserveLayer) IntSize(
+        val selectionLayerSize = if (reserveLayer && !unfilteredForeground) IntSize(
             dev.amenhancer.glass.GlassTabGeometry(expandedWidthPx, panelInset, leadingPx, tabsCount)
                 .tabWidth.fastRoundToInt().coerceAtLeast(1),
             refractionLayerSize.height,
         ) else IntSize.Zero
 
         val panelOffsetState = remember(density, readFrame) {
-            derivedStateOf { squeezeOffset(readFrame().restingWidth) }
+            derivedStateOf { readFrame().left + squeezeOffset(readFrame().restingWidth) }
         }
         val readPanelOffset = remember(panelOffsetState) { { panelOffsetState.value } }
 
@@ -294,26 +318,17 @@ fun LiquidBottomTabs(
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
                 onTap = { selectedTabClick.value?.invoke(currentIndex) },
-                pressedScale = 1.5f,
-                pressedScaleY = 1.45f,
+                pressedScale = CoolapkNavigationPolicy.PressedScale,
+                pressedScaleY = CoolapkNavigationPolicy.PressedScale,
+                coolapkMotion = true,
                 // Only the thumb's own gesture may light the highlight. A tap on another tab
                 // selects that tab without lighting the thumb while it settles there.
                 onDragStarted = {
-                    interactiveHighlight.pressAt(Offset.Zero)
+                    interactiveHighlight?.pressAt(Offset.Zero)
                 },
                 onDragStopped = {
-                    interactiveHighlight.releasePress()
-                    val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
-                    currentIndex = targetIndex
-                    // Recovered Coolapk settle: the pressed shape holds until the pill arrives and
-                    // the deformation follows the pill's own velocity through the flight.
-                    settleToValue(targetIndex.toFloat(), trackDeformationVelocity = true)
-                    animationScope.launch {
-                        offsetAnimation.animateTo(
-                            0f,
-                            LiquidMotion.recenter(0.5f)
-                        )
-                    }
+                    interactiveHighlight?.releasePress()
+                    animationScope.launch { offsetAnimation.animateTo(0f, LiquidMotion.recenter(0.5f)) }
                 },
                 onDrag = { _, dragAmount ->
                     updateValue(liveGeometry.value().geometry.draggedIndex(targetValue, dragAmount.x, liveIsLtr.value))
@@ -323,26 +338,24 @@ fun LiquidBottomTabs(
                 }
             )
         }
-        LaunchedEffect(selectedTabIndex) {
-            snapshotFlow { selectedTabIndex() }
-                .collectLatest { index ->
-                    currentIndex = index
-                }
-        }
-        LaunchedEffect(dampedDragAnimation) {
-            snapshotFlow { currentIndex }
-                .drop(1)
-                .collectLatest { index ->
-                    dampedDragAnimation.animateToValue(index.toFloat())
-                    onTabSelected(index)
-                }
-        }
-        LaunchedEffect(selectedTabIndex()) {
-            // Drawer/back navigation changes the native selected ID without a glass gesture.
-            currentIndex = selectedTabIndex()
-            if (dampedDragAnimation.targetValue != currentIndex.toFloat()) {
-                dampedDragAnimation.animateToValue(currentIndex.toFloat())
+        // External/semantic selection is authoritative. A pointer commit already starts its
+        // settle flight, so it must not be animated a second time by a currentIndex collector.
+        val liveSelect = rememberUpdatedState(onTabSelected)
+        val confirmedSelection = selectedTabIndex()
+        LaunchedEffect(confirmedSelection, semanticSelectionRevision) {
+            currentIndex = confirmedSelection
+            freeDragBridge.externalSelection(confirmedSelection)
+            if (dampedDragAnimation.targetValue != confirmedSelection.toFloat()) {
+                dampedDragAnimation.animateToValue(confirmedSelection.toFloat())
             }
+        }
+        freeDragBridge.confirmedIndex = confirmedSelection
+        freeDragBridge.onCommit = { index ->
+            if (index == confirmedSelection) selectedTabClick.value?.invoke(index)
+            else liveSelect.value(index)
+        }
+        freeDragBridge.onPanelOffset = { delta ->
+            animationScope.launch { offsetAnimation.snapTo(delta) }
         }
 
         // AM++: hand the thumb's live geometry to the highlight built above the box scope.
@@ -378,19 +391,14 @@ fun LiquidBottomTabs(
         // A withdrawn capsule must not keep owning the row's touches.
         freeDragBridge.enabled = dragEnabled
         freeDragBridge.onCanceled = {
-            interactiveHighlight.releasePress()
+            interactiveHighlight?.releasePress()
         }
 
-        val panelMaterial = if (optimizeCollapseRendering) {
-            remember(backdrop, panelBlur, containerColor, dampedDragAnimation, material, panelLayerSize) {
-                glassPanelMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, material, panelLayerSize)
-            }
-        } else glassPanelMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, null)
-        val refractionMaterial = if (optimizeCollapseRendering) {
-            remember(backdrop, panelBlur, containerColor, dampedDragAnimation, material, refractionLayerSize) {
-                glassRefractionMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, material, refractionLayerSize)
-            }
-        } else glassRefractionMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, null)
+        val panelMaterial = remember(backdrop, panelBlur, containerColor, dampedDragAnimation, material, panelLayerSize, useNativeEffects) {
+            if (useNativeEffects) glassPanelMaterial(backdrop, panelBlur, containerColor, dampedDragAnimation, material, panelLayerSize) { liveMotion.value }
+            else Modifier.clip(NavigationGlass.Shape).background(containerColor)
+                .border(0.5f.dp, Color.White.copy(alpha = 0.24f), NavigationGlass.Shape)
+        }
         // Keep the source nodes/layers alive, but do not measure or place their subtree when
         // the selection droplet has no need for it. Expanding places it again before drawing.
         val expandedVisible = gates.expandedVisible
@@ -410,7 +418,7 @@ fun LiquidBottomTabs(
                     translationY = readFrame().drop
                 }
                 .then(panelMaterial)
-                .then(interactiveHighlight.modifier)
+                .then(interactiveHighlight?.modifier ?: Modifier)
                 // Required sizing preserves the outward rebound beyond incoming constraints.
                 // The shared policy bounds it to the gap; GlassHostView provides drawing bleed.
                 .collapseSize(optimizeCollapseRendering, density, required = true,
@@ -422,18 +430,18 @@ fun LiquidBottomTabs(
         ) {
             // Only the cells fade, on the clamped resting width minus the panel's 4dp insets.
             // They must not stretch with the backplate's rebound.
-            Row(
+            if (!unfilteredForeground) Row(
                 Modifier.then(expandedLayout)
                     .collapseSize(optimizeCollapseRendering, density, widthPx = { readFrame().restingWidth - 8f * density.density })
-                    .fillMaxHeight().collapseAlpha(optimizeCollapseRendering) { readFrame().expandedAlpha },
+                    .fillMaxHeight().collapseAlpha(optimizeCollapseRendering) { readFrame().expandedAlpha }.selectableGroup(),
                 verticalAlignment = Alignment.CenterVertically,
                 content = { leadingContent?.invoke(this); content() }
             )
         }
 
-        CompositionLocalProvider(
+        if (!unfilteredForeground && useNativeEffects) CompositionLocalProvider(
             LocalLiquidBottomTabScale provides {
-                lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
+                if (liveMotion.value) lerp(1f, CoolapkNavigationPolicy.AccentPressedScale, dampedDragAnimation.pressProgress) else 1f
             }
         ) {
             Row(
@@ -441,13 +449,11 @@ fun LiquidBottomTabs(
                     .then(expandedLayout)
                     .clearAndSetSemantics {}
                     .alpha(0f)
-                    .layerBackdrop(tabsBackdrop)
+                    .layerBackdrop(requireNotNull(tabsBackdrop), recordOnly = true)
                     .graphicsLayer {
                         translationX = readPanelOffset()
                         translationY = readFrame().drop
                     }
-                    .then(refractionMaterial)
-                    .then(interactiveHighlight.modifier)
                     // `required*` to match the backplate above: this layer is invisible but is what
                     // the droplet refracts, so a coerced size would refract a strip that no longer
                     // lines up with the glass.
@@ -455,8 +461,7 @@ fun LiquidBottomTabs(
                         heightPx = { readFrame().controls.height - 8f * density.density })
                     .collapseSize(optimizeCollapseRendering, density, required = true,
                         widthPx = { readFrame().controls.capsuleWidth })
-                    .padding(horizontal = 4f.dp)
-                    .graphicsLayer(colorFilter = ColorFilter.tint(accentColor)),
+                    .padding(horizontal = 4f.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // The droplet refracts this layer, so its tabs narrow and fade with the visible row
@@ -476,13 +481,26 @@ fun LiquidBottomTabs(
         // layer here: the droplet's own surface, highlight and shadow are drawn by `drawBackdrop`
         // and would escape the alpha, leaving a sliver on the capsule.
         if (gates.expandedVisible) {
-            val selectionBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
-            val thumbMaterial = if (optimizeCollapseRendering) {
-                remember(selectionBackdrop, dampedDragAnimation, isLightTheme, selectionLayerSize) {
-                    glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme, selectionLayerSize,
-                        collapseOutline = true)
+            val thumbMaterial = if (unfilteredForeground || !useNativeEffects) {
+                remember(dampedDragAnimation, isLightTheme, containerColor) {
+                    // A translucent selection surface over the one genuinely blurred panel.
+                    // Preserve drag/scale feedback without capturing and filtering it again.
+                    Modifier.graphicsLayer {
+                        scaleX = NavigationGlass.scale(liveMotion.value, dampedDragAnimation.renderScaleX)
+                        scaleY = NavigationGlass.scale(liveMotion.value, dampedDragAnimation.renderScaleY)
+                    }.clip(NavigationGlass.Shape)
+                        .background(containerColor)
+                        .background(if (isLightTheme) Color.Black.copy(alpha = 0.1f) else Color.White.copy(alpha = 0.1f))
+                        .border(0.5f.dp, Color.White.copy(alpha = 0.2f), NavigationGlass.Shape)
                 }
-            } else glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme)
+            } else {
+                val selectionBackdrop = backdrop
+                remember(selectionBackdrop, tabsBackdrop, dampedDragAnimation, isLightTheme, selectionLayerSize, containerColor) {
+                    glassSelectionMaterial(selectionBackdrop, dampedDragAnimation, isLightTheme, selectionLayerSize,
+                        collapseOutline = true, contrastSurface = containerColor.copy(alpha = 1f),
+                        contentBackdrop = requireNotNull(tabsBackdrop), motionEnabled = { liveMotion.value })
+                }
+            }
             Box(
                 Modifier
                     .padding(horizontal = 4f.dp)
@@ -510,6 +528,28 @@ fun LiquidBottomTabs(
             )
         }
 
+        // One visible foreground row, above every blur/refraction/selection layer. The old
+        // hidden text-capture row is omitted in this mode, so labels stay sharp without duplication.
+        if (unfilteredForeground && expandedVisible) {
+            Row(Modifier.graphicsLayer {
+                    translationX = readPanelOffset()
+                    translationY = readFrame().drop
+                }
+                .collapseSize(optimizeCollapseRendering, density, required = true,
+                    heightPx = { readFrame().controls.height })
+                .collapseSize(optimizeCollapseRendering, density, required = true,
+                    widthPx = { readFrame().controls.capsuleWidth })
+                .padding(4f.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.then(expandedLayout)
+                    .collapseSize(optimizeCollapseRendering, density, widthPx = { readFrame().restingWidth - 8f * density.density })
+                    .fillMaxHeight().collapseAlpha(optimizeCollapseRendering) { readFrame().expandedAlpha }
+                    .selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
+                    leadingContent?.invoke(this)
+                    content()
+                }
+            }
+        }
+
         // AM++ scroll collapse: the withdrawn capsule's replacement face. It carries the
         // selected tab's glyph and is the only way back to the expanded bar, so it owns the
         // tap once it is the visible affordance. Drawn above the fading tab row.
@@ -527,11 +567,12 @@ fun LiquidBottomTabs(
                     .collapseAlpha(optimizeCollapseRendering) { readFrame().compactAlpha }
                     // The same drop the glass circle gets, so the glyph stays locked to it through
                     // the shrink and the rebound.
-                    .graphicsLayer { translationY = readFrame().drop }
+                    .graphicsLayer { translationY = readFrame().drop; translationX = readFrame().left }
                     // Clip before clickable so the indication shares the material's capsule.
-                    .clip(GlassCollapseShapes.capsule(optimizeCollapseRendering))
+                    .clip(NavigationGlass.Shape)
+                    .semantics(mergeDescendants = true) { selected = true; stateDescription = "当前选中" }
                     .then(
-                        if (interactive) Modifier.clickable(onClick = onExpandRequest!!) else Modifier
+                        if (interactive) Modifier.clickable(role = Role.Tab, onClick = onExpandRequest!!) else Modifier
                     ),
                 contentAlignment = Alignment.Center,
                 content = { compactContent() }
@@ -545,11 +586,12 @@ private fun glassPanelMaterial(
     backdrop: Backdrop, panelBlur: androidx.compose.ui.unit.Dp, containerColor: Color,
     dampedDragAnimation: DampedDragAnimation, material: VibrantBlur?,
     minLayerSize: IntSize = IntSize.Zero,
+    motionEnabled: () -> Boolean = { true },
 ): Modifier = Modifier.drawBackdrop(
     backdrop = backdrop,
     minLayerSize = material?.paddedSize(minLayerSize) ?: minLayerSize,
     clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
-    shape = { GlassCollapseShapes.capsule(material != null) },
+    shape = { NavigationGlass.Shape },
     effects = {
         if (material == null) {
             vibrancy()
@@ -559,10 +601,11 @@ private fun glassPanelMaterial(
     },
     layerBlock = {
         val progress = dampedDragAnimation.pressProgress
-        val scale = dev.amenhancer.glass.GlassPressGeometry.panelScale(size.width, 8f.dp.toPx(), progress)
+        val scale = NavigationGlass.scale(motionEnabled(), dev.amenhancer.glass.GlassPressGeometry.panelScale(size.width, 8f.dp.toPx(), progress))
         scaleX = scale
         scaleY = scale
     },
+    highlight = { Highlight(width = 0.5f.dp, alpha = 0.24f) },
     onDrawSurface = { drawRect(containerColor) }
 )
 
@@ -574,7 +617,7 @@ private fun glassRefractionMaterial(
     backdrop = backdrop,
     minLayerSize = material?.paddedSize(minLayerSize) ?: minLayerSize,
     clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
-    shape = { GlassCollapseShapes.capsule(material != null) },
+    shape = { NavigationGlass.Shape },
     effects = {
         val progress = dampedDragAnimation.pressProgress
         if (material == null) {
@@ -597,51 +640,92 @@ private fun glassSelectionMaterial(
     backdrop: Backdrop, dampedDragAnimation: DampedDragAnimation, isLightTheme: Boolean,
     minLayerSize: IntSize = IntSize.Zero,
     collapseOutline: Boolean = false,
-): Modifier = Modifier.drawBackdrop(
-    backdrop = backdrop,
+    contrastSurface: Color = Color.Unspecified,
+    contentBackdrop: Backdrop? = null,
+    motionEnabled: () -> Boolean = { true },
+): Modifier {
+    val hasContrastSurface = contrastSurface != Color.Unspecified
+    // An opaque protection surface covers this background before the accent content is drawn.
+    // Keep its geometry/highlight, but do not sample and refract pixels that cannot be visible.
+    val opaqueContrastSurface = hasContrastSurface && contrastSurface.alpha >= 1f
+    val thumbLayerBlock: GraphicsLayerScope.() -> Unit = {
+        // One visible transform, shared with both backdrop sampling paths as in 16.7 p59.
+        scaleX = NavigationGlass.scale(motionEnabled(), dampedDragAnimation.renderScaleX)
+        scaleY = NavigationGlass.scale(motionEnabled(), dampedDragAnimation.renderScaleY)
+    }
+    val background = Modifier.drawBackdrop(
+    backdrop = if (opaqueContrastSurface) com.kyant.backdrop.backdrops.emptyBackdrop() else backdrop,
     minLayerSize = minLayerSize,
     clipCompositingStrategy = if (minLayerSize != IntSize.Zero) CompositingStrategy.Auto else CompositingStrategy.Offscreen,
-    shape = { GlassCollapseShapes.capsule(collapseOutline) },
+    shape = { NavigationGlass.Shape },
     effects = {
-        val progress = dampedDragAnimation.pressProgress
-        lens(
-            10f.dp.toPx() * progress,
-            14f.dp.toPx() * progress,
-            chromaticAberration = true
-        )
+        if (!opaqueContrastSurface) {
+            val progress = if (motionEnabled()) dampedDragAnimation.pressProgress else 0f
+            lens(
+                10f.dp.toPx() * progress,
+                14f.dp.toPx() * progress,
+                chromaticAberration = true
+            )
+        }
     },
     highlight = {
         val progress = dampedDragAnimation.pressProgress
-        Highlight.Default.copy(alpha = progress)
+        Highlight.Default.copy(alpha = if (motionEnabled()) progress * 0.24f else 0.16f)
     },
-    shadow = {
-        val progress = dampedDragAnimation.pressProgress
-        Shadow(alpha = progress)
+    shadow = if (hasContrastSurface) null else {
+        {
+            val progress = dampedDragAnimation.pressProgress
+            Shadow(alpha = progress)
+        }
     },
-    innerShadow = {
-        val progress = dampedDragAnimation.pressProgress
-        InnerShadow(
-            radius = 8f.dp * progress,
-            alpha = progress
-        )
+    innerShadow = if (hasContrastSurface) null else {
+        {
+            val progress = dampedDragAnimation.pressProgress
+            InnerShadow(radius = 8f.dp * progress, alpha = progress)
+        }
     },
-    layerBlock = {
-        // The render scale carries the velocity squeeze for as long as the interaction is alive
-        // (recovered LiquidTabMotionState m9344/m9345/m9350), so the pill stays liquid through
-        // the settle flight instead of freezing at its last drag shape.
-        scaleX = dampedDragAnimation.renderScaleX
-        scaleY = dampedDragAnimation.renderScaleY
-    },
+    layerBlock = thumbLayerBlock,
     onDrawSurface = {
-        val progress = dampedDragAnimation.pressProgress
-        drawRect(
-            if (isLightTheme) Color.Black.copy(0.1f)
-            else Color.White.copy(0.1f),
-            alpha = 1f - progress
-        )
-        drawRect(Color.Black.copy(alpha = 0.03f * progress))
+        if (hasContrastSurface) drawRect(contrastSurface)
     }
 )
+    if (contentBackdrop == null) return background
+    return background.drawBackdrop(
+        // The outer material already scales this node. Forward that same transform only to
+        // the source sampler, so it can invert it without adding a second graphics layer.
+        backdrop = NavigationTransformedBackdrop(contentBackdrop, thumbLayerBlock),
+        shape = { NavigationGlass.Shape },
+        minLayerSize = minLayerSize,
+        clipCompositingStrategy = CompositingStrategy.Auto,
+        effects = {
+            val press = if (motionEnabled()) dampedDragAnimation.pressProgress else 0f
+            lens(CoolapkNavigationPolicy.ThumbLensHeightDp.dp.toPx() * press,
+                CoolapkNavigationPolicy.ThumbLensAmountDp.dp.toPx() * press, chromaticAberration = true)
+        },
+        highlight = null, shadow = null,
+        onDrawSurface = {
+            val press = dampedDragAnimation.pressProgress
+            drawRect(if (isLightTheme) Color.Black.copy(alpha = 0.1f) else Color.White.copy(alpha = 0.1f), alpha = 1f - press)
+            drawRect(Color.Black.copy(alpha = 0.03f * press))
+        },
+    )
+}
+
+/** CoolApk 16.7 p59's forcedLayerBlock adapter; this never transforms the destination node. */
+private class NavigationTransformedBackdrop(
+    private val backdrop: Backdrop,
+    private val forcedLayerBlock: GraphicsLayerScope.() -> Unit,
+) : Backdrop {
+    override val isCoordinatesDependent: Boolean = backdrop.isCoordinatesDependent
+
+    override fun DrawScope.drawBackdrop(
+        density: Density,
+        coordinates: LayoutCoordinates?,
+        layerBlock: (GraphicsLayerScope.() -> Unit)?,
+    ) {
+        with(backdrop) { drawBackdrop(density, coordinates, forcedLayerBlock) }
+    }
+}
 
 private data class CollapseFrame(
     val progress: Float,
@@ -651,6 +735,7 @@ private data class CollapseFrame(
     val drop: Float,
     val expandedAlpha: Float,
     val compactAlpha: Float,
+    val left: Float,
 )
 
 private data class CollapseGates(
@@ -697,165 +782,134 @@ private class PillCentre {
     }
 }
 
-/**
- * AM++: owns every touch on the bar. A pointer that starts on another tab takes the thumb over
- * immediately and drags it freely across the whole bar, while one that starts on the thumb's own
- * tab holds it in place. A second finger landing mid-drag is ignored outright and only inherits
- * the drag when it is still held as the finger in charge lifts.
- */
+/** One owner, preview on down and one optional commit on up, recovered from 16.7.0. */
 private class FreeDragBridge {
     var frame: (() -> CollapseFrame)? = null
     var offset: (() -> Float)? = null
     var animation: DampedDragAnimation? = null
-    var tabWidth: Float = 0f
-    var panelWidth: Float = 0f
-    var panelInset: Float = 0f
-    var panelOffset: Float = 0f
-    var tabsCount: Int = 0
-    var isLtr: Boolean = true
-    /** AM++: false once the capsule has withdrawn, so it cannot keep owning the row. */
-    var enabled: Boolean = true
+    var tabWidth = 0f
+    var panelWidth = 0f
+    var panelInset = 0f
+    var panelOffset = 0f
+    var tabsCount = 0
+    var isLtr = true
+    var enabled = true
+    var confirmedIndex = 0
     var isTabEnabled: (Int) -> Boolean = { true }
     var onCanceled: () -> Unit = {}
+    var onCommit: (Int) -> Unit = {}
+    var onPanelOffset: (Float) -> Unit = {}
+    private val session = NavigationGestureSession()
+
+    fun externalSelection(index: Int) {
+        session.interrupt {
+            onCanceled()
+            animation?.let { damped ->
+                damped.onDragStopped.invoke(damped)
+                damped.animateToValue(index.toFloat())
+            }
+        }
+    }
+
+    private fun cancel(token: Long, initial: Int, damped: DampedDragAnimation) {
+        if (!session.finish(token)) return
+        damped.settleToValue(initial.toFloat(), trackDeformationVelocity = damped.phase == DampedDragAnimation.Phase.Dragging)
+        onCanceled()
+        damped.onDragStopped.invoke(damped)
+    }
 
     val modifier: Modifier = Modifier.pointerInput(this) {
         awaitEachGesture {
-            val down = awaitFirstDown(
-                requireUnconsumed = false,
-                pass = PointerEventPass.Initial
-            )
-            if (!enabled) return@awaitEachGesture
-            val targetIndex = tabIndexAt(down.position.x)
-            val damped = animation
-            val originalIndex = damped?.targetValue
-                ?.fastRoundToInt()
-                ?.fastCoerceIn(0, tabsCount - 1)
-
-            if (
-                damped != null &&
-                targetIndex != null &&
-                originalIndex != null &&
-                isTabEnabled(targetIndex)
-            ) {
-                // A press on the tab the thumb already occupies is a plain hold, so the thumb stays
-                // where it is and only follows the finger's motion. A press on any other tab is
-                // taken over, and the thumb rides across to that finger instead.
-                val grabsInPlace = targetIndex == originalIndex
-                // Take ownership at the initial pass so the tab's ordinary clickable cannot
-                // finish this sequence before the thumb's own gesture does.
-                down.consume()
-                damped.onDragStarted.invoke(damped, down.position)
-                damped.press()
-                if (!grabsInPlace) {
-                    damped.updateValue(valueAt(down.position.x))
-                }
-
-                var ownerId = down.id
-                var ownerPosition = down.position
-                var traveled = 0f
-                // Handing the drag over moves the thumb, so only a hold that never changed hands
-                // may still count as a plain tap on it.
-                var tapEligible = grabsInPlace
-                // Other fingers that land during this drag, oldest first. They are swallowed while
-                // the owner holds, and the newest one still held inherits the drag when it lifts.
-                val held = mutableListOf<Pair<PointerId, Offset>>()
-                var canceled = false
-                try {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-
-                        for (change in event.changes) {
-                            if (change.id == ownerId) continue
-                            if (!change.pressed && !change.previousPressed) continue
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (!enabled || down.isConsumed) return@awaitEachGesture
+            val damped = animation ?: return@awaitEachGesture
+            val hit = tabIndexAt(down.position.x) ?: return@awaitEachGesture
+            val selectable = (0 until tabsCount).filter { isTabEnabled(it) }
+            if (hit !in selectable) return@awaitEachGesture
+            val initial = confirmedIndex
+            val gestureLtr = isLtr
+            val token = session.begin()
+            damped.onDragStarted.invoke(damped, down.position)
+            damped.press()
+            damped.previewToValue(hit.toFloat())
+            var anchorX = down.position.x
+            var claimed = false
+            var resolved = false
+            var lastValue = hit.toFloat()
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (!session.owns(token)) break
+                    val change = event.changes.firstOrNull { it.id == down.id }
+                    if (change == null || !enabled || isLtr != gestureLtr || selectable.any { !isTabEnabled(it) }) {
+                        cancel(token, initial, damped)
+                        resolved = true
+                        break
+                    }
+                    // Compose delivers Android CANCEL as a consumed, native-event-free release
+                    // copied from the last sample. It must not commit like a real (even consumed) UP.
+                    val syntheticCancel = event.motionEvent == null && change.previousPressed &&
+                        !change.pressed && change.isConsumed &&
+                        change.uptimeMillis == change.previousUptimeMillis
+                    if (syntheticCancel) {
+                        cancel(token, initial, damped)
+                        resolved = true
+                        break
+                    }
+                    if (change.changedToUpIgnoreConsumed()) {
+                        if (claimed) {
+                            lastValue = CoolapkNavigationPolicy.dragValue(hit, anchorX, change.position.x,
+                                frame?.invoke()?.geometry?.tabWidth ?: tabWidth, gestureLtr, selectable)
                             change.consume()
-                            when {
-                                !change.previousPressed -> {
-                                    // A press that lands mid-drag is only a hand-over candidate, and
-                                    // only when it targets a tab that may be selected.
-                                    if (tabIndexAt(change.position.x)?.let { isTabEnabled(it) } == true) {
-                                        held.removeAll { it.first == change.id }
-                                        held.add(change.id to change.position)
-                                    }
-                                }
-
-                                change.pressed -> {
-                                    val index = held.indexOfFirst { it.first == change.id }
-                                    if (index >= 0) {
-                                        held[index] = change.id to change.position
-                                    }
-                                }
-
-                                else -> held.removeAll { it.first == change.id }
-                            }
                         }
-
-                        val change = event.changes.fastFirstOrNull { it.id == ownerId }
-                        if (change == null) {
-                            canceled = true
-                            break
-                        }
-                        change.consume()
-                        if (change.changedToUpIgnoreConsumed()) {
-                            // Hand the drag over to the newest finger still down. One that already
-                            // lifted leaves nothing behind, so the drag simply ends where it is.
-                            val next = held.lastOrNull() ?: break
-                            held.removeAt(held.lastIndex)
-                            ownerId = next.first
-                            ownerPosition = next.second
-                            tapEligible = false
-                            damped.updateValue(valueAt(ownerPosition.x))
-                            continue
-                        }
-                        val dragAmount = change.position - ownerPosition
-                        if (dragAmount != Offset.Zero) {
-                            if (tapEligible) {
-                                traveled += dragAmount.getDistance()
-                            }
-                            damped.onDrag.invoke(damped, IntSize.Zero, dragAmount)
-                        }
-                        ownerPosition = change.position
-                    }
-
-                    if (canceled) {
+                        val finish = CoolapkNavigationPolicy.finish(initial, hit, lastValue, claimed, true, selectable)
+                        if (!session.finish(token)) break
+                        resolved = true
+                        damped.settleToValue(finish.settle.toFloat(), trackDeformationVelocity = claimed)
                         onCanceled()
-                        damped.animateToValue(originalIndex.toFloat())
-                    } else {
+                        finish.commit?.let { onCommit(it) }
                         damped.onDragStopped.invoke(damped)
-                        // The thumb's own gesture reports a tap the same way: a hold that never moved
-                        // beyond the touch slop is the finger pressing and lifting in place.
-                        if (tapEligible && traveled <= viewConfiguration.touchSlop) {
-                            damped.onTap?.invoke()
+                        break
+                    }
+                    if (!change.pressed || change.isConsumed) {
+                        cancel(token, initial, damped)
+                        resolved = true
+                        break
+                    }
+                    if (!claimed) {
+                        val claim = CoolapkNavigationPolicy.claim(down.position.x, down.position.y,
+                            change.position.x, change.position.y, viewConfiguration.touchSlop)
+                        if (claim != null) {
+                            claimed = true
+                            anchorX = claim.anchorX
                         }
                     }
-                } finally {
-                    // Pointer cancellation and menu disposal must not leave a held lens behind.
-                    onCanceled()
-                    damped.release()
+                    if (claimed) {
+                        change.consume()
+                        lastValue = CoolapkNavigationPolicy.dragValue(hit, anchorX, change.position.x,
+                            frame?.invoke()?.geometry?.tabWidth ?: tabWidth, gestureLtr, selectable)
+                        damped.updateValue(lastValue)
+                        onPanelOffset(change.position.x - change.previousPosition.x)
+                    }
                 }
+            } finally {
+                if (!resolved) cancel(token, initial, damped)
             }
         }
     }
 
     private fun tabIndexAt(x: Float): Int? {
-        val tabWidth = frame?.invoke()?.geometry?.tabWidth ?: this.tabWidth
-        if (tabWidth <= 0f) return null
-        val contentX = logicalX(x)
-        if (contentX < 0f || contentX >= tabWidth * tabsCount) return null
-        val visualIndex = (contentX / tabWidth).toInt().fastCoerceIn(0, tabsCount - 1)
-        return visualIndex
-    }
-
-    private fun valueAt(x: Float): Float =
-        ((logicalX(x) / (frame?.invoke()?.geometry?.tabWidth ?: tabWidth)) - 0.5f)
-            .fastCoerceIn(0f, (tabsCount - 1).toFloat())
-
-    private fun logicalX(x: Float): Float {
-        val panelWidth = frame?.invoke()?.restingWidth ?: this.panelWidth
-        val panelOffset = offset?.invoke() ?: this.panelOffset
-        return if (isLtr) {
-            x - panelOffset - panelInset
-        } else {
-            panelWidth - x + panelOffset - panelInset
+        val current = frame?.invoke()
+        val width = current?.geometry?.tabWidth ?: tabWidth
+        if (!width.isFinite() || width <= 0f || !x.isFinite()) return null
+        val panel = current?.restingWidth ?: panelWidth
+        val moved = x - (offset?.invoke() ?: panelOffset)
+        val logical = if (isLtr) moved else panel - moved
+        // Inclusive neighbouring edges choose the first slot, as n19's nearest-centre tie does.
+        for (i in 0 until tabsCount) {
+            val left = panelInset + i * width
+            if (logical >= left && logical <= left + width) return i
         }
+        return null
     }
 }
