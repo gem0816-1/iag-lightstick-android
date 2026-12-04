@@ -1,5 +1,31 @@
 # 公开版验证记录
 
+## v0.9.39 / code49
+
+2026-12-04，在独立公开 `beta` 副本完成本地核对。保留公开版原创替换图稿、开源许可和后台 HTTPS 启动方式。
+
+| 检查 | 实际结果 |
+| --- | --- |
+| Debug APK | `:app:assembleDebug` 通过。包名 `com.iag.lightstick`，版本 `0.9.39`，构建编号 49。 |
+| JVM | App 140 项，玻璃模块 95 项，0 失败、0 错误、0 跳过。 |
+| Debug Lint | 0 错误，29 警告。 |
+| 后端 | WSL Ubuntu 24.04 的 Python 单元测试 37 项通过。 |
+| 安装与设备 | 覆盖安装、真机 BLE、真机光学渲染及 Google Play 审核未执行。 |
+
+Windows 构建命令
+
+```powershell
+.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest :ampp-glass:testDebugUnitTest :app:lintDebug --offline --console=plain
+```
+
+后端命令可在 Linux 或 WSL 的仓库根目录执行。
+
+```bash
+python3 -B -m unittest discover -v -s backend
+```
+
+## v0.9.33 / code43
+
 2026-12-01，在独立公开副本上验证 v0.9.33/code43。使用 JDK 21、Gradle Wrapper 9.7.1、AGP 9.3.2 和 Kotlin/Compose 2.4.10。
 
 ```powershell

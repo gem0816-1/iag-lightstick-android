@@ -191,4 +191,41 @@ class StickEffectsTest {
         assertThrows(IllegalArgumentException::class.java) { StickPreset.fromJson(item("5", "-1")) }
         assertThrows(IllegalArgumentException::class.java) { StickPreset.fromJson(item("1", "2147483648")) }
     }
+
+    @Test fun pickedColorPreservesFlashBreatheAndTheResolvedRandomPreset() {
+        val rig = Rig()
+        val flash = preset(StickColorType.FLASH, "#F00", 19)
+        val breathe = preset(StickColorType.BREATHE, "#0F0", 7)
+        val random = preset(StickColorType.RANDOM)
+        rig.effects.select(flash, wheelColor = "#ABC")
+        rig.effects.select(breathe, wheelColor = "#123456")
+        rig.effects.select(random, listOf(random, flash), wheelColor = "#00F")
+        assertEquals(listOf(
+            StickProtocol.hex(StickProtocol.flash("#ABC", 19)),
+            StickProtocol.hex(StickProtocol.breathe("#123456", 7)),
+            StickProtocol.hex(StickProtocol.flash("#00F", 19)),
+        ), rig.frames.map { it.second })
+        assertEquals(StickColorType.FLASH, rig.effects.activePreset?.colorType)
+    }
+
+    @Test fun pickedRainbowColorShowsImmediatelyAndRetainsThePaletteCycle() {
+        val rig = Rig()
+        val rainbow = preset(StickColorType.RAINBOW, interval = 150)
+        rig.effects.select(rainbow)
+        rig.clock.advance(75)
+        rig.effects.select(rainbow, wheelColor = "#123")
+        assertEquals(75L to StickProtocol.hex(StickProtocol.color("#123")), rig.frames.single())
+        rig.clock.advance(7 * 150L)
+        assertEquals(8, rig.frames.size)
+        val actual = rig.frames.map { it.second }
+        assertEquals(7, actual.take(7).toSet().size)
+        assertEquals(actual.first(), actual.last())
+        assertEquals(StickColorType.RAINBOW, rig.effects.activePreset?.colorType)
+    }
+
+    @Test fun pickedSolidColorOverridesPresetValueAndUsesCurrentBrightness() {
+        val rig = Rig(brightness = 50)
+        rig.effects.select(preset(StickColorType.SOLID, value = "#0F0"), wheelColor = "#00F")
+        assertEquals(StickProtocol.hex(StickProtocol.color("#00F", 50)), rig.frames.single().second)
+    }
 }

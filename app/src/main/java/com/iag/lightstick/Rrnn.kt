@@ -5,7 +5,7 @@ import org.json.JSONObject
 /*
  * RRNN 官方回放数据（jiaoben.js payload schema）：
  * schemaVersion 2 / timeDomain 'target-video-seconds' / target{key,cid,duration,bvid,page} / fxs[]。
- * 由配置的公开入口提供 library.json，App 端忽略未知字段。
+ * 由在线曲库 library.json 分发，App 端解析宽容（未知字段忽略）。
  */
 
 data class RrnnCue(

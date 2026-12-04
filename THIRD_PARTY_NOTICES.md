@@ -1,6 +1,6 @@
 # Third-party notices and public-source adaptations
 
-This public source snapshot is based on IAG Android v0.9.21, versionCode 31.
+This public beta source snapshot is based on IAG Android v0.9.39, versionCode 49.
 The public snapshot is distributed under GPL-3.0-only; see LICENSE. Existing
 third-party notices and source headers remain applicable.
 
@@ -31,7 +31,7 @@ third-party notices and source headers remain applicable.
 - The personal fixed BLE address and its address-specific ranking are removed;
   existing device-name/service matching and BLE frames are unchanged.
 - The public variant's visible label is `IAG Light Stick`. The application ID,
-  version, storage schema and signing configuration are unchanged.
+  version, storage schema and signing configuration match this version's development baseline.
 - Unused historical glass sources, a concert-specific placeholder asset,
   local handoff/configuration, decompiled references, packet captures, old APKs,
   signing material and local build evidence are excluded from this repository.

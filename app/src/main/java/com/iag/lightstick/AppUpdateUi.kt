@@ -10,14 +10,12 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -28,7 +26,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -36,8 +33,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.core.content.FileProvider
+import com.kyant.backdrop.Backdrop
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -46,7 +43,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
-internal fun AppUpdateDialog(visible: Boolean, onDismiss: () -> Unit) {
+internal fun AppUpdateDialog(backdrop: Backdrop, visible: Boolean, onDismiss: () -> Unit) {
     if (!visible) return
     val context = LocalContext.current
     val colors = LocalAmColors.current
@@ -103,49 +100,50 @@ internal fun AppUpdateDialog(visible: Boolean, onDismiss: () -> Unit) {
         }
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            Modifier.fillMaxWidth().heightIn(max = 420.dp).clip(RoundedCornerShape(24.dp))
-                .background(colors.panel).verticalScroll(rememberScrollState()).padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            BasicText("应用更新", style = TextStyle(color = colors.ink, fontSize = 22.sp))
-            BasicText("当前版本 v${BuildConfig.VERSION_NAME}", style = TextStyle(color = colors.ink, fontSize = 14.sp))
-            BasicText(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                style = TextStyle(color = colors.ink, fontSize = 14.sp))
-            val next = update
-            if (next != null) {
-                CloudAction(if (readyFile != null) "继续安装" else "下载并安装", !busy) {
-                    val existing = readyFile
-                    if (existing?.isFile == true) {
-                        installFile(existing)
-                    } else {
-                        busy = true
-                        status = "正在下载…"
-                        scope.launch {
-                            try {
-                                val file = withContext(Dispatchers.IO) {
-                                    source.download(next, File(context.cacheDir, "app-update"),
-                                        { verifyApplicationUpdate(context, it, next) },
-                                        { percentage ->
-                                            ensureActive()
-                                            if (percentage % 10 == 0) status = "正在下载 $percentage%"
-                                        })
+    AmMessageOverlay(visible, onDismiss) {
+        AmMessageSurface(backdrop, "应用更新", Modifier.amMessageBounds()) {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                BasicText("应用更新", style = TextStyle(color = colors.ink, fontSize = 22.sp))
+                BasicText("当前版本 v${BuildConfig.VERSION_NAME}", style = TextStyle(color = colors.ink, fontSize = 14.sp))
+                BasicText(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = TextStyle(color = colors.ink, fontSize = 14.sp))
+                val next = update
+                if (next != null) {
+                    CloudAction(if (readyFile != null) "继续安装" else "下载并安装", !busy) {
+                        val existing = readyFile
+                        if (existing?.isFile == true) {
+                            installFile(existing)
+                        } else {
+                            busy = true
+                            status = "正在下载…"
+                            scope.launch {
+                                try {
+                                    val file = withContext(Dispatchers.IO) {
+                                        source.download(next, File(context.cacheDir, "app-update"),
+                                            { verifyApplicationUpdate(context, it, next) },
+                                            { percentage ->
+                                                ensureActive()
+                                                if (percentage % 10 == 0) status = "正在下载 $percentage%"
+                                            })
+                                    }
+                                    readyFile = file
+                                    installFile(file)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    status = "下载或校验失败，请重试。"
+                                } finally {
+                                    busy = false
                                 }
-                                readyFile = file
-                                installFile(file)
-                            } catch (cancel: CancellationException) {
-                                throw cancel
-                            } catch (_: Exception) {
-                                status = "下载或校验失败，请重试。"
-                            } finally {
-                                busy = false
                             }
                         }
                     }
                 }
+                CloudAction("关闭", true, onDismiss)
             }
-            CloudAction("关闭", true, onDismiss)
         }
     }
 }

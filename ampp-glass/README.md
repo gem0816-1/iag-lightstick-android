@@ -33,10 +33,9 @@ For navigation specify `panelHeight = 56.dp` explicitly: the lower-level
 supplies 56dp. The mini material itself fills its bounds; the application sets
 43dp on its layout. Refer to `THIRD_PARTY_NOTICES.md` for source provenance.
 
-The public snapshot includes 61 JVM tests across seven test classes: the
-AM++ policy/geometry tests and IAG scroll/interaction regressions. Run
+The module includes 49 existing AM++ JUnit tests across six test classes (five
+unmodified; the scroll accumulator test only changes its package). Run
 `./gradlew.bat :ampp-glass:testDebugUnitTest` from `app-android` to
 check policy and geometry, including zero-width layers, invalid animation
-samples, RTL tab boundaries, collapse rebound, interaction phases and settle
-cleanup. These tests do not render or
+samples, RTL tab boundaries and collapse rebound. These tests do not render or
 visually verify the glass.

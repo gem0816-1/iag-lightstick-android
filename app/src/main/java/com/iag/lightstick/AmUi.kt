@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -86,7 +88,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -108,6 +109,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -135,6 +137,19 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import android.os.SystemClock
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.graphics.compositeOver
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /*
  * AM++（AMPLUS/AM-plus-plus）玻璃与 AM 宿主浅色界面。
@@ -241,6 +256,7 @@ private fun AmGlassButton(
     tint: Color? = null,
     enabled: Boolean = true,
     description: String? = null,
+    controlTouch: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val settings = LocalGlassSettings.current
@@ -248,13 +264,28 @@ private fun AmGlassButton(
     val material = remember(radius) { VibrantBlur(radius) }
     val neutral = GlassNeutral
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 1.04f else 1f, LiquidMotion.button(), label = "amGlassBtnScale")
+    val pressed = if (controlTouch) rememberControlPressed(interaction).value
+        else interaction.collectIsPressedAsState().value
+    val motion = !controlTouch || (rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f) > 0f
+    val scale by animateFloatAsState(
+        targetValue = if (!pressed || !motion) 1f else if (controlTouch) 0.97f else 1.04f,
+        animationSpec = when {
+            !controlTouch -> LiquidMotion.button()
+            pressed -> AmControlMotion.press
+            else -> AmControlMotion.release
+        },
+        label = "amGlassBtnScale",
+    )
+    val touch = Modifier
+        .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier)
+        .then(if (enabled) Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick) else Modifier)
+    val transform = Modifier.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+        alpha = if (enabled) 1f else 0.45f
+    }
     Box(
-        modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale; alpha = if (enabled) 1f else 0.45f }
-            .then(if (description != null) Modifier.semantics { contentDescription = description } else Modifier)
-            .then(if (enabled) Modifier.clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick) else Modifier)
+        modifier.then(if (controlTouch) touch.then(transform) else transform.then(touch))
             .then(if (settings.enabled) Modifier.drawBackdrop(
                 backdrop = backdrop, shape = { shape },
                 effects = {
@@ -270,6 +301,57 @@ private fun AmGlassButton(
         contentAlignment = Alignment.Center,
         content = content,
     )
+}
+
+internal object AmControlMotion {
+    val press = responseSpring(0.20f, 1f)
+    val release = responseSpring(0.25f, 0.82f)
+
+    private fun responseSpring(seconds: Float, damping: Float): SpringSpec<Float> {
+        val radiansPerSecond = 2.0 * PI / seconds
+        return spring(dampingRatio = damping, stiffness = (radiansPerSecond * radiansPerSecond).toFloat(),
+            visibilityThreshold = 0.001f)
+    }
+
+    fun iconInk(tint: Color, colors: AmColors, glass: Boolean): Color {
+        val face = if (glass) tint.copy(alpha = 0.75f).compositeOver(colors.background) else tint
+        return if (face.luminance() > 0.179f) Color.Black else Color.White
+    }
+}
+
+@Composable
+private fun rememberControlPressed(source: InteractionSource): State<Boolean> {
+    val pressed = remember(source) { mutableStateOf(false) }
+    LaunchedEffect(source) {
+        val active = mutableSetOf<PressInteraction.Press>()
+        var startedAt = 0L
+        var pendingRelease: Job? = null
+        source.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> {
+                    pendingRelease?.cancel()
+                    if (active.isEmpty()) startedAt = SystemClock.uptimeMillis()
+                    active += interaction
+                    pressed.value = true
+                }
+                is PressInteraction.Release -> {
+                    if (active.remove(interaction.press) && active.isEmpty()) {
+                        // A quick release can arrive in the same frame as its press.
+                        val elapsed = SystemClock.uptimeMillis() - startedAt
+                        val remaining = (48L - elapsed).coerceAtLeast(0L)
+                        pendingRelease = launch {
+                            delay(remaining)
+                            pressed.value = false
+                        }
+                    }
+                }
+                is PressInteraction.Cancel -> {
+                    if (active.remove(interaction.press) && active.isEmpty()) pressed.value = false
+                }
+            }
+        }
+    }
+    return pressed
 }
 
 // ---------- 通用控件 ----------
@@ -316,9 +398,12 @@ private fun AmPillButton(
 
 /** 播放大钮：当前灯色玻璃圆钮（灯灭回落中性玻璃），图标按亮度自适应黑白。 */
 @Composable
-private fun AmMainButton(backdrop: Backdrop, playing: Boolean, ledColor: Color, modifier: Modifier = Modifier, onClick: () -> Unit, description: String = if (playing) "暂停" else "播放") {
-    AmGlassButton(backdrop, onClick, modifier, shape = CircleShape, tint = ledColor, description = description) {
-        val iconColor = if (ledColor.copy(alpha = 1f).luminance() > 0.4f) Color.Black else Color.White
+private fun AmMainButton(backdrop: Backdrop, playing: Boolean, ledColor: Color, modifier: Modifier = Modifier,
+    onClick: () -> Unit, description: String = if (playing) "暂停" else "播放", controlTouch: Boolean = false) {
+    AmGlassButton(backdrop, onClick, modifier, shape = CircleShape, tint = ledColor,
+        description = description, controlTouch = controlTouch) {
+        val iconColor = if (controlTouch) AmControlMotion.iconInk(ledColor, LocalAmColors.current, LocalGlassSettings.current.enabled)
+            else if (ledColor.copy(alpha = 1f).luminance() > 0.4f) Color.Black else Color.White
         AmIcon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, Modifier.size(32.dp), tint = iconColor)
     }
 }
@@ -528,42 +613,70 @@ fun AmStickHero(colorHex: String, modifier: Modifier = Modifier) {
 @Composable
 private fun AmColorWheel(size: Dp, selectedColor: String, onColor: (String) -> Unit,
     onDragColor: (String) -> Unit, onDragFinished: () -> Unit) {
-    val context = LocalContext.current
-    val density = LocalDensity.current
-    val bitmap = remember(context) { BitmapFactory.decodeResource(context.resources, R.drawable.iag_color_wheel)?.asImageBitmap() }
+    val resources = LocalContext.current.resources
+    val bitmap = remember(resources) { BitmapFactory.decodeResource(resources, R.drawable.iag_color_wheel) }
+    val image = remember(bitmap) { bitmap?.asImageBitmap() }
     var marker by remember { mutableStateOf(Offset.Unspecified) }
-    val sidePx = with(density) { size.toPx() }
     val tap = rememberUpdatedState(onColor)
     val drag = rememberUpdatedState(onDragColor)
     val finish = rememberUpdatedState(onDragFinished)
-    fun select(offset: Offset, dragging: Boolean = false) {
-        val radius = sidePx / 2f
-        val dx = offset.x - radius
-        val dy = offset.y - radius
-        if (dx * dx + dy * dy > radius * radius) return
-        marker = offset
-        val image = bitmap ?: return
-        val x = (offset.x / sidePx * image.width).toInt().coerceIn(0, image.width - 1)
-        val y = (offset.y / sidePx * image.height).toInt().coerceIn(0, image.height - 1)
-        val pixel = image.asAndroidBitmap().getPixel(x, y)
-        if (AndroidColor.alpha(pixel) > 0 && (pixel and 0x00FFFFFF) != 0x00FFFFFF) {
-            val color = "#%02X%02X%02X".format(AndroidColor.red(pixel), AndroidColor.green(pixel), AndroidColor.blue(pixel))
-            if (dragging) drag.value(color) else tap.value(color)
-        }
-    }
+
     Box(
-        Modifier
-            .size(size)
-            .pointerInput(bitmap) { detectTapGestures { select(it) } }
+        Modifier.size(size).semantics { contentDescription = "色盘" }
             .pointerInput(bitmap) {
-                detectDragGestures(onDragStart = { select(it, true) },
-                    onDragEnd = { finish.value() }, onDragCancel = { finish.value() }) { change, _ ->
-                    select(change.position, true)
-                    change.consume()
+                val source = bitmap ?: return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val width = this.size.width
+                    val height = this.size.height
+                    val radius = minOf(width, height) / 2f
+                    val center = Offset(width / 2f, height / 2f)
+
+                    fun sample(point: Offset): String? {
+                        if ((point - center).getDistance() >= radius) return null
+                        val x = (point.x / width * source.width).toInt().coerceIn(0, source.width - 1)
+                        val y = (point.y / height * source.height).toInt().coerceIn(0, source.height - 1)
+                        val pixel = source.getPixel(x, y)
+                        if (AndroidColor.alpha(pixel) == 0) return null
+                        return "#%06X".format(pixel and 0x00FFFFFF)
+                    }
+
+                    val downColor = sample(down.position) ?: return@awaitEachGesture
+                    // Own a touch that starts on the wheel, so the page cannot scroll it away.
+                    down.consume()
+                    var dragging = false
+                    var lastColor = downColor
+                    try {
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.isConsumed) break
+                            if (!change.pressed) {
+                                val color = sample(change.position)
+                                if (color != null) {
+                                    marker = change.position
+                                    if (!dragging) tap.value(color) else if (color != lastColor) drag.value(color)
+                                }
+                                change.consume()
+                                break
+                            }
+                            if (change.position == change.previousPosition) continue
+                            change.consume()
+                            if (!dragging && (change.position - down.position).getDistance() < viewConfiguration.touchSlop) continue
+                            val color = sample(change.position) ?: continue
+                            marker = change.position
+                            if (!dragging || color != lastColor) {
+                                dragging = true
+                                lastColor = color
+                                drag.value(color)
+                            }
+                        }
+                    } finally {
+                        if (dragging) finish.value()
+                    }
                 }
             },
     ) {
-        bitmap?.let { Image(it, contentDescription = null, modifier = Modifier.fillMaxSize()) }
+        image?.let { Image(it, contentDescription = null, modifier = Modifier.fillMaxSize()) }
         Canvas(Modifier.fillMaxSize()) {
             if (marker.x.isFinite() && marker.y.isFinite()) {
                 drawCircle(Color.White, 10.dp.toPx(), marker, style = Stroke(2.5.dp.toPx()))
@@ -746,7 +859,12 @@ internal fun AmTimeline(project: LightingArrangement, positionMs: Long, onSeek: 
 
 // ---------- 弹层（液态玻璃） ----------
 
-data class AmAction(val title: String, val destructive: Boolean = false, val action: () -> Unit)
+data class AmAction(
+    val title: String,
+    val destructive: Boolean = false,
+    val detail: String? = null,
+    val action: () -> Unit,
+)
 
 /** 跟随状态点（JIHUA §1 状态卡）：只有色点 + 一个词，不加说明。 */
 data class AmFollowStatus(val label: String, val color: Color)
@@ -809,44 +927,131 @@ fun AmActionSheet(backdrop: Backdrop, visible: Boolean, title: String? = null, m
 }
 
 @Composable
-fun AmDialog(backdrop: Backdrop, visible: Boolean, title: String, message: String, confirmText: String, confirmDestructive: Boolean = false, onConfirm: () -> Unit, onDismiss: () -> Unit) {
-    AnimatedVisibility(visible, enter = fadeIn(LiquidMotion.enter()), exit = fadeOut(LiquidMotion.exit())) {
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.24f)).clickable(onClick = onDismiss), contentAlignment = Alignment.Center) {
-            val cardInteraction = remember { MutableInteractionSource() }
-            AmGlassSurface(
-                backdrop,
-                Modifier
-                    .padding(horizontal = 40.dp)
-                    .fillMaxWidth()
-                    .clickable(interactionSource = cardInteraction, indication = null) {},
-                shape = RoundedCornerShape(20.dp),
-                tint = GlassPanel,
-            ) {
-                Column(Modifier.fillMaxWidth()) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        AmText(title, style = AmHeadline, align = TextAlign.Center)
-                        Spacer(Modifier.height(5.dp))
-                        AmText(message, style = AmFootnote, align = TextAlign.Center)
-                    }
-                    Row(Modifier.fillMaxWidth().height(46.dp)) {
-                        Box(Modifier.weight(1f).fillMaxHeight().clickable(onClick = onDismiss), contentAlignment = Alignment.Center) {
-                            AmText("取消", style = AmBody.copy(color = AmSecondary))
+internal fun AmMessageActions(
+    backdrop: Backdrop,
+    visible: Boolean,
+    title: String,
+    actions: List<AmAction>,
+    onDismiss: () -> Unit,
+) {
+    AmMessageOverlay(visible, onDismiss) {
+        AmMessageSurface(backdrop, title, Modifier.amMessageBounds()) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                AmText(
+                    title,
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp).semantics { heading() },
+                    AmHeadline,
+                )
+                actions.forEach { item ->
+                    AmMessageSeparator()
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .clickable(role = Role.Button, onClick = item.action)
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        AmText(item.title, style = AmBody.copy(color = if (item.destructive) amMessageAccent(true) else AmInk))
+                        item.detail?.let {
+                            Spacer(Modifier.height(4.dp))
+                            AmText(it, style = AmFootnote.copy(color = LocalAmColors.current.panelSecondary))
                         }
+                    }
+                }
+                AmMessageSeparator()
+                AmMessageButton("取消", onDismiss, Modifier.fillMaxWidth(), LocalAmColors.current.panelSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+fun AmDialog(
+    backdrop: Backdrop,
+    visible: Boolean,
+    title: String,
+    message: String,
+    confirmText: String,
+    confirmDestructive: Boolean = false,
+    showCancel: Boolean = true,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AmMessageOverlay(visible, onDismiss) {
+        AmMessageSurface(backdrop, title, Modifier.amMessageBounds()) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    AmText(title, Modifier.semantics { heading() }, AmHeadline, TextAlign.Center)
+                    Spacer(Modifier.height(6.dp))
+                    AmText(message, style = AmFootnote.copy(color = LocalAmColors.current.panelSecondary), align = TextAlign.Center)
+                }
+                AmMessageSeparator()
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                    if (showCancel) {
+                        AmMessageButton("取消", onDismiss, Modifier.weight(1f).fillMaxHeight(), LocalAmColors.current.panelSecondary)
                         Box(Modifier.width(0.5.dp).fillMaxHeight().background(AmSeparator))
-                        Box(Modifier.weight(1f).fillMaxHeight().clickable(onClick = onConfirm), contentAlignment = Alignment.Center) {
-                            AmText(
-                                confirmText,
-                                style = AmBody.copy(fontWeight = FontWeight.SemiBold, color = if (confirmDestructive) AmRed else AmBlue),
-                            )
-                        }
                     }
+                    AmMessageButton(
+                        confirmText, onConfirm, Modifier.weight(1f).fillMaxHeight(),
+                        amMessageAccent(confirmDestructive),
+                    )
                 }
             }
         }
     }
 }
 
+@Composable
+private fun AmMessageSeparator() = Box(Modifier.fillMaxWidth().height(0.5.dp).background(AmSeparator))
+
+@Composable
+private fun AmMessageButton(text: String, onClick: () -> Unit, modifier: Modifier, color: Color) {
+    Box(
+        modifier.heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick).padding(horizontal = 8.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        AmText(text, style = AmBody.copy(fontWeight = FontWeight.SemiBold, color = color), align = TextAlign.Center)
+    }
+}
+
+@Composable
+internal fun amMessageAccent(destructive: Boolean): Color {
+    val dark = LocalAmColors.current.dark
+    return if (destructive) {
+        if (dark) Color(0xFFFFA0A8) else Color(0xFFA5172B)
+    } else {
+        if (dark) Color(0xFF92CAFF) else Color(0xFF004C99)
+    }
+}
+
 // ---------- 页面：控制 ----------
+
+
+@Composable
+private fun AmControlModeButton(
+    backdrop: Backdrop,
+    mode: Int,
+    currentMode: Int,
+    modifier: Modifier,
+    onMode: (Int) -> Unit,
+) {
+    val selected = currentMode == mode
+    val colors = LocalAmColors.current
+    AmGlassButton(
+        backdrop, { onMode(mode) }, modifier.heightIn(min = 48.dp).semantics { this.selected = selected },
+        tint = colors.selection.takeIf { selected },
+        controlTouch = true,
+    ) {
+        AmText(
+            effectAmTitle(mode), Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+            AmBody.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                color = if (selected) amMessageAccent(false) else colors.ink),
+            align = TextAlign.Center, maxLines = 2,
+        )
+    }
+}
 
 @Composable
 fun AmControlPage(
@@ -857,7 +1062,6 @@ fun AmControlPage(
     previewColor: String,
     baseColor: String,
     brightness: Int,
-    colors: List<Triple<String, String, String>>,
     onColor: (String) -> Unit,
     onBrightness: (Int) -> Unit,
     onMode: (Int) -> Unit,
@@ -888,44 +1092,32 @@ fun AmControlPage(
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             AmStickHero(previewColor, Modifier.fillMaxWidth())
         }
-        Column(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
-            AmText(effectAmTitle(mode), style = AmTitle2)
-        }
 
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             AmColorWheel(150.dp, baseColor, onColor, onDragColor, onColorDragFinished)
-        }
-        Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            colors.forEach { (name, hex, _) ->
-                val selected = baseColor.equals(hex, true)
-                Box(
-                    Modifier.semantics { contentDescription = name; this.selected = selected; role = Role.Button }.size(38.dp).clip(CircleShape).background(if (selected) LocalAmColors.current.selection else AmFill).clickable { onColor(hex) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(Modifier.size(26.dp).clip(CircleShape).background(amColor(hex)).border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape))
-                }
-            }
         }
 
         Spacer(Modifier.height(18.dp))
         Row(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
+            horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AmRoundButton(backdrop, mode == 2, Modifier.size(46.dp), onClick = { onMode(2) }, icon = Icons.Outlined.Shuffle)
-            AmRoundButton(backdrop, mode == 0, Modifier.size(46.dp), onClick = { onMode(0) }, icon = Icons.Outlined.PowerSettingsNew)
-            AmMainButton(backdrop, mode != 0, amColor(previewColor), Modifier.size(72.dp), onClick = onMainToggle, description = if (mode != 0) "关灯" else "开灯")
-            AmRoundButton(backdrop, mode == 5, Modifier.size(46.dp), onClick = { onMode(5) }, icon = Icons.Outlined.Waves)
-            AmRoundButton(backdrop, mode == 3, Modifier.size(46.dp), onClick = { onMode(3) }, icon = Icons.Outlined.Bolt)
+            AmControlModeButton(backdrop, 2, mode, Modifier.weight(1f), onMode)
+            AmControlModeButton(backdrop, 0, mode, Modifier.weight(1f), onMode)
+            AmMainButton(
+                backdrop, mode != 0, amColor(previewColor), Modifier.size(72.dp), onClick = onMainToggle,
+                description = if (mode != 0) "关灯" else "开灯", controlTouch = true,
+            )
+            AmControlModeButton(backdrop, 5, mode, Modifier.weight(1f), onMode)
+            AmControlModeButton(backdrop, 3, mode, Modifier.weight(1f), onMode)
         }
 
         Spacer(Modifier.height(14.dp))
         if (presets.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 presets.forEach { preset ->
-                    AmGlassButton(backdrop, { onPreset(preset) }, shape = Capsule()) {
+                    AmGlassButton(backdrop, { onPreset(preset) }, shape = Capsule(), controlTouch = true) {
                         AmText(preset.name, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), AmBody.copy(fontSize = 13.sp))
                     }
                 }
@@ -933,10 +1125,8 @@ fun AmControlPage(
             Spacer(Modifier.height(12.dp))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(4 to "眨眼", 6 to "聚会", 7 to "七彩", 8 to "星空").forEach { (effect, label) ->
-                AmGlassButton(backdrop, { onMode(effect) }, Modifier.weight(1f), shape = Capsule(), tint = if (mode == effect) AmBlue else null) {
-                    AmText(label, Modifier.padding(vertical = 10.dp), AmBody.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (mode == effect) Color.White else AmInk))
-                }
+            for (effect in listOf(4, 6, 7, 8)) {
+                AmControlModeButton(backdrop, effect, mode, Modifier.weight(1f), onMode)
             }
         }
 
@@ -965,6 +1155,10 @@ fun AmLibraryPage(
     followActive: Boolean,
     followStatus: AmFollowStatus?,
     followOffsetMs: Long,
+    showFollowOffset: Boolean,
+    biliFollowing: Boolean,
+    followHint: String?,
+    onConfirmBiliVideo: (() -> Unit)?,
     onFollowToggle: () -> Unit,
     onFollowOffset: (Long) -> Unit,
     onImport: () -> Unit,
@@ -1060,7 +1254,7 @@ fun AmLibraryPage(
                                 tint = if (followActive) AmBlue else null,
                             ) {
                                 AmText(
-                                    "跟随视频",
+                                    if (biliFollowing) "停止跟随" else "跟随视频",
                                     Modifier.padding(horizontal = 10.dp),
                                     AmBody.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = if (followActive) Color.White else AmInk),
                                 )
@@ -1069,7 +1263,7 @@ fun AmLibraryPage(
                                 Box(Modifier.size(8.dp).clip(CircleShape).background(status.color))
                                 AmText(status.label, style = AmFootnote.copy(fontSize = 12.sp))
                             }
-                            if (followActive) {
+                            if (showFollowOffset) {
                                 AmGlassButton(backdrop, { onFollowOffset(-500L) }, Modifier.size(38.dp), shape = CircleShape) {
                                     AmText("−", style = AmBody.copy(fontWeight = FontWeight.Bold))
                                 }
@@ -1082,6 +1276,16 @@ fun AmLibraryPage(
                                 AmGlassButton(backdrop, { onFollowOffset(500L) }, Modifier.size(38.dp), shape = CircleShape) {
                                     AmText("+", style = AmBody.copy(fontWeight = FontWeight.Bold))
                                 }
+                            }
+                        }
+                        if (followHint != null) {
+                            Spacer(Modifier.height(8.dp))
+                            AmText(followHint, style = AmFootnote.copy(color = AmSecondary))
+                        }
+                        if (onConfirmBiliVideo != null) {
+                            Spacer(Modifier.height(8.dp))
+                            AmGlassButton(backdrop, onConfirmBiliVideo, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                AmText("确认当前 B 站视频", style = AmFootnote)
                             }
                         }
                         Spacer(Modifier.height(10.dp))

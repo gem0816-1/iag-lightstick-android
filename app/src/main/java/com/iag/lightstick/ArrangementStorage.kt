@@ -222,6 +222,16 @@ class ArrangementStorage internal constructor(private val directory: File) {
             }.getOrNull()
         }
 
+    internal fun listAndRemoveRetiredDemo(onReadFailure: (ReadFailure) -> Unit): List<StoredArrangement> = synchronized(LOCK) {
+        list(onReadFailure).filterNot { stored ->
+            if (!LibrarySync.isRetiredDemo(stored.arrangement)) return@filterNot false
+            runCatching { delete(stored.id) }.onFailure { error ->
+                onReadFailure(ReadFailure("${stored.id}.json", error.message ?: "删除演示失败"))
+            }
+            true
+        }
+    }
+
     fun importJson(json: String, requestId: String? = null, replaceExisting: Boolean = false): StoredArrangement = synchronized(LOCK) {
         // A restored external-import request reuses its private ID, preventing rotation duplicates.
         if (requestId != null) require(requestId.matches(Regex("[0-9a-fA-F-]{36}"))) { "导入请求标识无效" }
@@ -261,6 +271,7 @@ class ArrangementStorage internal constructor(private val directory: File) {
 
     private fun decodeImport(json: String): ArrangementDocument = runCatching { ArrangementDocuments.decode(json) }
         .getOrElse { error("编排文件无效：${it.message ?: "不支持的格式"}") }
+        .also { require(!LibrarySync.isRetiredDemo(it.arrangement)) { "广州跨年演示已下架" } }
 
     fun delete(id: String) = synchronized(LOCK) {
         require(id.matches(Regex("[0-9a-fA-F-]{36}"))) { "工程标识无效" }

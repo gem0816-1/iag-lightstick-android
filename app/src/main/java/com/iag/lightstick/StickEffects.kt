@@ -100,8 +100,8 @@ class StickEffects(
         this.brightness = brightness
     }
 
-    fun select(preset: StickPreset, presets: List<StickPreset> = listOf(preset)) {
-        val selected = if (preset.colorType == StickColorType.RANDOM) {
+    fun select(preset: StickPreset, presets: List<StickPreset> = listOf(preset), wheelColor: String? = null) {
+        val resolved = if (preset.colorType == StickColorType.RANDOM) {
             val candidates = presets.filter { it.colorType != StickColorType.RANDOM && it != preset &&
                 (preset.id == null || it.id == null || it.id != preset.id) }
             require(candidates.isNotEmpty()) { "没有可随机选择的其他灯效" }
@@ -109,14 +109,20 @@ class StickEffects(
             require(index in candidates.indices) { "随机选择越界" }
             candidates[index]
         } else preset
+        val picked = wheelColor?.let(StickProtocol::normalizeColor)
+        val selected = if (picked == null) resolved else resolved.copy(
+            color = picked,
+            value = if (resolved.colorType == StickColorType.SOLID) picked else resolved.value,
+        )
         manualOperation()
+        if (picked != null) currentColor = picked
         activePreset = selected
         onPresetChanged(selected)
         when (selected.colorType) {
             StickColorType.SOLID -> send(StickProtocol.color(selected.value ?: currentColor, brightness))
             StickColorType.FLASH -> send(StickProtocol.flash(selected.color, selected.interval ?: 0))
             StickColorType.BREATHE -> send(StickProtocol.breathe(selected.color, selected.interval ?: 0))
-            StickColorType.RAINBOW -> startRainbow(selected.interval?.toLong() ?: DEFAULT_RAINBOW_INTERVAL_MS)
+            StickColorType.RAINBOW -> startRainbow(selected.interval?.toLong() ?: DEFAULT_RAINBOW_INTERVAL_MS, picked)
             StickColorType.RANDOM -> error("随机结果不能再次指向随机项")
         }
     }
@@ -183,14 +189,19 @@ class StickEffects(
         }
     }
 
-    private fun startRainbow(interval: Long) {
+    private fun startRainbow(interval: Long, firstColor: String?) {
         val token = generation
+        val palette = firstColor?.let(::paletteStartingWith) ?: RAINBOW_COLORS
         var index = 0
+        if (firstColor != null) {
+            send(StickProtocol.color(firstColor))
+            index = 1
+        }
         fun scheduleNext() {
             rainbowTask = scheduler.schedule(interval) {
                 if (token != generation) return@schedule
-                send(StickProtocol.color(RAINBOW_COLORS[index]))
-                index = (index + 1) % RAINBOW_COLORS.size
+                send(StickProtocol.color(palette[index]))
+                index = (index + 1) % palette.size
                 if (token == generation) scheduleNext()
             }
         }
@@ -201,5 +212,8 @@ class StickEffects(
         const val DEFAULT_RAINBOW_INTERVAL_MS = 500L
         const val COLOR_DRAG_INTERVAL_MS = 100L
         val RAINBOW_COLORS = listOf("#FF0000", "#FF7F00", "#FFFF00", "#00FF00", "#00BFFF", "#0000FF", "#8B00FF")
+
+        internal fun paletteStartingWith(color: String): List<String> =
+            listOf(color) + RAINBOW_COLORS.filterNot { it == color }.take(RAINBOW_COLORS.size - 1)
     }
 }

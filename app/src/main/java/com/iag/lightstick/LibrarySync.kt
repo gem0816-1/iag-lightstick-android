@@ -20,6 +20,12 @@ object LibrarySync {
     internal data class Entry(val raw: String, val project: LightingArrangement, val reference: ByteArray?)
     internal data class Prepared(val version: Int?, val entries: List<Entry>)
 
+    internal fun isRetiredDemo(project: LightingArrangement): Boolean {
+        val title = project.name.filterNot(Char::isWhitespace)
+        return (title == "IAMGLORIA广州跨年" || title == "IAMGLORIA广州跨年·演示时间轴（重建版）") &&
+            BiliVideoRef.parse(project.videoUrl)?.id == "BV1otha6wEZc"
+    }
+
     internal fun prepare(body: String): Prepared {
         require(body.trimStart().startsWith("{")) { "曲库响应格式无效" }
         val root = JSONObject(body)
@@ -67,7 +73,8 @@ object LibrarySync {
                 val version = prepared.version
                 if (!force && version != null && version <= prefs.getInt("version", -1)) return@withLock "曲库已是最新 v$version"
                 val storage = ArrangementStorage(app)
-                for (entry in prepared.entries) {
+                val entries = prepared.entries.filterNot { isRetiredDemo(it.project) }
+                for (entry in entries) {
                     job.ensureActive()
                     storage.upsertRaw(entry.raw)
                     entry.reference?.let { bytes ->
@@ -77,8 +84,8 @@ object LibrarySync {
                 }
                 job.ensureActive()
                 if (version != null) check(prefs.edit().putInt("version", version).commit()) { "无法保存曲库版本" }
-                if (version == null) "曲库已同步：${prepared.entries.first().project.name}"
-                else "曲库已更新 v$version · ${prepared.entries.size} 份工程"
+                if (version == null) entries.singleOrNull()?.let { "曲库已同步：${it.project.name}" } ?: "曲库已同步 · 无新增工程"
+                else "曲库已更新 v$version · ${entries.size} 份工程"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

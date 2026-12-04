@@ -24,6 +24,7 @@ class ArrangementPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val biliFollow = intent?.getBooleanExtra(EXTRA_BILI_FOLLOW, false) == true
         val title = intent?.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "灯光编排" }
         val openApp = PendingIntent.getActivity(
             this,
@@ -37,16 +38,16 @@ class ArrangementPlaybackService : Service() {
             Intent(ACTION_REALIGN).setPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("正在播放灯光编排")
-            .setContentText(title)
+            .setContentText(if (biliFollow) "B 站媒体会话跟随" else title)
             .setContentIntent(openApp)
-            .addAction(0, "重新对齐", realign)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .build()
+        if (!biliFollow) builder.addAction(0, "重新对齐", realign)
+        val notification: Notification = builder.build()
         try {
             startForeground(NOTIFICATION_ID, notification)
         } catch (e: SecurityException) {
@@ -68,6 +69,7 @@ class ArrangementPlaybackService : Service() {
 
     companion object {
         const val EXTRA_TITLE = "com.iag.lightstick.ARRANGEMENT_TITLE"
+        const val EXTRA_BILI_FOLLOW = "com.iag.lightstick.BILI_FOLLOW"
         const val ACTION_REALIGN = "com.iag.lightstick.REALIGN"
         const val ACTION_STATUS = "com.iag.lightstick.PLAYBACK_STATUS"
         const val EXTRA_ERROR = "playback_error"

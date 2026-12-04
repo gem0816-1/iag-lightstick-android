@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -63,6 +64,8 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.backdrops.rememberCanvasBackdrop
@@ -155,6 +158,18 @@ class MainActivity : AppCompatActivity() {
     private var followManual by mutableStateOf(false)
     private var followOffsetMs by mutableStateOf(0L)
     private var followEngine: FollowEngine? = null
+    private var biliFollower: BiliMediaSessionFollower? = null
+    private var biliProject: StoredArrangement? = null
+    private var biliReading by mutableStateOf<BiliFollowReading?>(null)
+    private var followNotice by mutableStateOf<String?>(null)
+    private var biliSettingsProject: StoredArrangement? = null
+    private var audioPermissionProject: StoredArrangement? = null
+    private var biliConfirmation by mutableStateOf<Long?>(null)
+    private var inForeground = false
+    private var biliPlaybackServiceStarted = false
+    private lateinit var biliSettingsLauncher: ActivityResultLauncher<Intent>
+    private lateinit var audioPermissionLauncher: ActivityResultLauncher<String>
+    private lateinit var audioSettingsLauncher: ActivityResultLauncher<Intent>
     private var pendingFollowRefId = ""
     private var pendingManualFollow = false
     private var recordingRefId by mutableStateOf<String?>(null)
@@ -174,11 +189,15 @@ class MainActivity : AppCompatActivity() {
     private var pendingCaptureMode = CaptureService.MODE_MUSIC
     private var effectTick = 0
     private var musicPaletteIndex = -1
+    private var wheelColorChosen = false
+    private var musicWheelColor: String? = null
+    private var lastWheelDragFrameAt: Long? = null
+    private var effectColors = StickEffects.RAINBOW_COLORS
 
     private val arrangementTicker = object : Runnable {
         override fun run() {
             if (!arrangementPlaying) return
-            if (followActive) return
+            if (followActive || biliFollower != null) return
             val project = selectedArrangement() ?: run {
                 pauseArrangement()
                 return
@@ -205,42 +224,26 @@ class MainActivity : AppCompatActivity() {
         Triple(255, 56, 0), Triple(26, 255, 58), Triple(174, 64, 255),
         Triple(255, 204, 0), Triple(0, 255, 80), Triple(203, 0, 255),
     )
-    private val colors = listOf(
-        Triple("冰蓝", "#34CFFF", "ICE"),
-        Triple("粉色", "#FF3D8D", "PINK"),
-        Triple("紫色", "#9B6BFF", "VIOLET"),
-        Triple("绿色", "#28E29B", "GREEN"),
-        Triple("金色", "#FFC857", "GOLD"),
-        Triple("白色", "#F4F6FF", "WHITE"),
-    )
-
-    /** User-specified single-stick palette; the source app's fifth color differs. */
-    private val rainbowColors = StickEffects.RAINBOW_COLORS
-
     private val effectTicker = object : Runnable {
         override fun run() {
-            if (currentMode != 2 && currentMode !in 6..8) return
-            val base = scaleColor(selectedBaseColor, brightness / 100f)
-            val color = renderEffect(currentMode, effectTick++, base)
+            if (currentMode != 6 && currentMode != 8) return
+            val tick = effectTick++
+            val color = if (currentMode == 6) effectColors[tick % effectColors.size]
+                else if (tick % 3 == 2) "#000000" else effectColors.random()
             setCurrentPreviewColor(color)
             if (::controller.isInitialized && controller.state == LightStickController.State.CONNECTED) {
                 controller.updateKeepAliveColor(colorComponent(color, 0), colorComponent(color, 2), colorComponent(color, 4))
             }
-            // 分模式周期：随机/七彩 = 官方 loop_interval 500ms，聚会 = 快速循环，星空 = 闪烁间隔
-            val period = when (currentMode) {
-                2 -> 500L
-                6 -> 150L
-                7 -> 500L
-                8 -> 300L
-                else -> 100L
-            }
+            val period = if (currentMode == 6) 150L else 300L
             effectHandler.postDelayed(this, period)
         }
     }
 
     private fun renderMusicFrame() {
         if (!musicActive || musicPaletteIndex !in musicPalette.indices) return
-        val (red, green, blue) = musicPalette[musicPaletteIndex]
+        val (red, green, blue) = musicWheelColor?.let { color ->
+            Triple(colorComponent(color, 0), colorComponent(color, 2), colorComponent(color, 4))
+        } ?: musicPalette[musicPaletteIndex]
         val gainSteps = latestMusicLevel.coerceIn(0, 200) * 120 / 200
         val gain = gainSteps / 120f * musicBrightness / 100f
         val rgb = Triple((red * gain).toInt(), (green * gain).toInt(), (blue * gain).toInt())
@@ -295,6 +298,7 @@ class MainActivity : AppCompatActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == ArrangementPlaybackService.ACTION_STATUS) {
                 intent.getStringExtra(ArrangementPlaybackService.EXTRA_ERROR)?.let(::log)
+                if (biliFollower != null) biliPlaybackServiceStarted = false
                 return
             }
             followEngine?.forceRelock()
@@ -338,6 +342,20 @@ class MainActivity : AppCompatActivity() {
             pendingExportId = null
             if (uri != null) exportSelectedArrangement(uri, targetId)
         }
+        biliSettingsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val project = biliSettingsProject
+            biliSettingsProject = null
+            if (project != null && project == selectedStored()) {
+                if (BiliMediaSessionFollower.hasAccess(this)) startBiliFollow(project)
+                else followNotice = "未开启通知使用权。仍可手动播放或选择音频跟随。"
+            }
+        }
+        audioPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            finishAudioPermissionRequest()
+        }
+        audioSettingsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            finishAudioPermissionRequest()
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         val lightBars = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK != Configuration.UI_MODE_NIGHT_YES
@@ -353,8 +371,13 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     deviceState = state
                     deviceName = name
-                    if (state == LightStickController.State.CONNECTED && arrangementPlaying) {
+                    if (biliFollower != null) {
+                        if (state == LightStickController.State.CONNECTED) resetBiliOutputPhase()
+                        biliFollower?.refresh()
+                        updateBiliPlaybackService()
+                    } else if (state == LightStickController.State.CONNECTED && arrangementPlaying) {
                         uiHandler.post {
+                            if (biliFollower != null) return@post
                             startArrangementForegroundService()
                             selectedArrangement()?.let { renderArrangementPosition(it, arrangementPositionMs, forceOutput = true) }
                         }
@@ -519,25 +542,30 @@ class MainActivity : AppCompatActivity() {
         // Keeping these separate avoids a component recording and sampling itself.
         val backdrop = rememberCanvasBackdrop { drawAmBackdropGlow(palette.background) }
         val pageBackdrop = rememberLayerBackdrop()
-        BackHandler(
-            enabled = showGlassSettings || nowPlayingExpanded || showMenu || rowMenu != null || confirmDeleteId != null || showHelp || showSettings || showFollowDialog,
-        ) {
+        val messageVisible = showGlassSettings || showMenu || rowMenu != null || showAppUpdate || showCloudArrangements ||
+            confirmDeleteId != null || showHelp || showSettings || showFollowDialog || biliConfirmation != null
+        BackHandler(enabled = messageVisible || nowPlayingExpanded) {
             when {
+                showAppUpdate -> showAppUpdate = false
+                showCloudArrangements -> if (!cloudBusy) showCloudArrangements = false
                 showGlassSettings -> showGlassSettings = false
-                nowPlayingExpanded -> nowPlayingExpanded = false
                 showMenu -> showMenu = false
                 rowMenu != null -> rowMenu = null
                 confirmDeleteId != null -> confirmDeleteId = null
+                biliConfirmation != null -> biliConfirmation = null
                 showFollowDialog -> showFollowDialog = false
                 showHelp -> showHelp = false
                 showSettings -> showSettings = false
+                nowPlayingExpanded -> nowPlayingExpanded = false
             }
         }
         Box(Modifier.fillMaxSize()) {
             // Keep page composition/scroll state alive while skipping all covered glass drawing.
-            Box(Modifier.fillMaxSize().drawWithContent {
-                if (!playerCovered || !nowPlayingExpanded) drawContent()
-            }) {
+            Box(
+                Modifier.fillMaxSize()
+                    .then(if (messageVisible) Modifier.clearAndSetSemantics { hideFromAccessibility() } else Modifier)
+                    .drawWithContent { if (!playerCovered || !nowPlayingExpanded) drawContent() },
+            ) {
             pageState.SaveableStateProvider(activeTab) {
             Box(Modifier.fillMaxSize().then(if (glassSettings.enabled) Modifier.layerBackdrop(pageBackdrop) else Modifier).nestedScroll(pageScroll)) {
                 // 可见背景层（与玻璃取样源同源绘制）
@@ -557,14 +585,13 @@ class MainActivity : AppCompatActivity() {
                             previewColor = if (playerCovered) artworkColor else previewColor,
                             baseColor = selectedBaseColor,
                             brightness = brightness,
-                            colors = colors,
                             onColor = ::setBaseColor,
                             onBrightness = ::updateColorBrightness,
                             onDragColor = ::dragBaseColor,
-                            onColorDragFinished = { if (stickEffects.dragging) stickEffects.endColorDrag() },
+                            onColorDragFinished = ::finishColorDrag,
                             onBrightnessFinished = { stickEffects.setBrightness(brightness, finished = true) },
                             presets = stickPresets,
-                            onPreset = ::selectStickPreset,
+                            onPreset = { selectStickPreset(it) },
                             onMode = ::chooseEffect,
                             onMainToggle = ::onMainToggle,
                             onMenu = { showMenu = true },
@@ -580,11 +607,15 @@ class MainActivity : AppCompatActivity() {
                             connected = connected,
                             previewColor = if (playerCovered) artworkColor else previewColor,
                             message = arrangementMessage,
-                            followActive = followActive,
-                            followStatus = followStatusUi(followState, followManual),
-                            followOffsetMs = followOffsetMs,
+                            followActive = followActive || biliReading != null,
+                            followStatus = biliReading?.let(::biliStatusUi) ?: followStatusUi(followState, followManual),
+                            followOffsetMs = biliReading?.offsetMs ?: followOffsetMs,
+                            showFollowOffset = followActive || biliReading?.confirmed == true,
+                            biliFollowing = biliReading != null,
+                            followHint = biliReading?.let(::biliHint) ?: followNotice,
+                            onConfirmBiliVideo = if (biliReading?.canConfirm == true) ::showBiliConfirmation else null,
                             onFollowToggle = ::onFollowToggle,
-                            onFollowOffset = { delta -> followEngine?.let { followOffsetMs = it.adjustOffset(delta) } },
+                            onFollowOffset = ::adjustFollowOffset,
                             onImport = { importArrangementLauncher.launch(arrayOf("*/*")) },
                             onCloudArrangements = ::openCloudArrangements,
                             onSelect = ::selectArrangement,
@@ -695,20 +726,19 @@ class MainActivity : AppCompatActivity() {
                 } else null,
             )
             if (BuildConfig.DIRECT_APP_UPDATES) {
-                AppUpdateDialog(showAppUpdate, onDismiss = { showAppUpdate = false })
+                AppUpdateDialog(pageBackdrop, showAppUpdate, onDismiss = { showAppUpdate = false })
             }
-            CloudArrangementPanel(showCloudArrangements, cloudBusy, cloudStatus, cloudProjects,
+            CloudArrangementPanel(pageBackdrop, showCloudArrangements, cloudBusy, cloudStatus, cloudProjects,
                 onRefresh = ::refreshCloudArrangements,
                 onDownload = ::downloadCloudArrangement, onDismiss = { showCloudArrangements = false })
             AmGlassSettingsPanel(pageBackdrop, showGlassSettings, glassSettings,
                 onSettings = { glassSettings = it.normalized() }, onDismiss = { showGlassSettings = false })
 
             val row = rowMenu
-            AmActionSheet(
+            AmMessageActions(
                 backdrop = pageBackdrop,
                 visible = row != null,
-                title = row?.arrangement?.name,
-                message = null,
+                title = row?.arrangement?.name ?: "编排操作",
                 actions = listOf(
                     AmAction(if (recordingRefId == null) "录制参考指纹" else "停止录制参考指纹") {
                         val target = row
@@ -754,20 +784,40 @@ class MainActivity : AppCompatActivity() {
                 onDismiss = { rowMenu = null },
             )
 
-            AmDialog(
+            AmMessageActions(
                 backdrop = pageBackdrop,
                 visible = showFollowDialog,
-                title = "跟随视频",
-                message = if (selectedProject != null &&
-                    File(filesDir, "ref_${LibrarySync.refIdFor(selectedProject.videoUrl, selectedProject.name)}.bin").exists()
-                ) "开始监听后播放视频，自动对齐（支持拖动）"
-                else "开始监听后播放视频，出声即从当前进度跟随",
-                confirmText = "开始监听",
-                onConfirm = {
-                    showFollowDialog = false
-                    startFollow()
-                },
+                title = "跟随视频所需权限",
+                actions = listOf(
+                    AmAction(
+                        "通知使用权",
+                        detail = "跟随 B 站视频。系统授权可能涉及其他应用的通知。IAG 只读取 B 站媒体会话的播放状态、进度和视频标识。",
+                    ) {
+                        showFollowDialog = false
+                        chooseBiliFollow()
+                    },
+                    AmAction(
+                        "录音与屏幕捕获",
+                        detail = "音频跟随。用 Android 的屏幕捕获授权读取系统播放音频。",
+                    ) {
+                        showFollowDialog = false
+                        startFollow()
+                    },
+                ),
                 onDismiss = { showFollowDialog = false },
+            )
+
+            AmDialog(
+                backdrop = pageBackdrop,
+                visible = biliConfirmation != null,
+                title = "确认 B 站视频",
+                message = "请确认 B 站当前播放的视频与所选编排「${selectedProject?.name.orEmpty()}」一致。换视频或换分 P 后请重新确认，B 站有时不会提供新的视频标识。",
+                confirmText = "确认并跟随",
+                onConfirm = {
+                    biliConfirmation?.let { biliFollower?.confirm(it) }
+                    biliConfirmation = null
+                },
+                onDismiss = { biliConfirmation = null },
             )
 
             AmDialog(
@@ -788,8 +838,9 @@ class MainActivity : AppCompatActivity() {
                 backdrop = pageBackdrop,
                 visible = showHelp,
                 title = "使用说明",
-                message = "「编排」可直接导入 Resolve Cue、iaglight 或 RRNN 文件，行菜单可导出或分享。点「跟随视频」开始监听后再播放视频；含参考指纹时可自动对齐。「设备」连接荧光棒，「控制」调整灯效，「律动」跟随系统音频。",
+                message = "「编排」可导入 Resolve Cue、iaglight 或 RRNN 文件，行菜单可导出或分享。「跟随视频」里选「通知使用权」来跟随 B 站媒体会话，播放并确认对应视频后跟随。选「录音与屏幕捕获」使用原音频跟随，含参考指纹时可自动对齐。「设备」连接荧光棒，「控制」调整灯效，「律动」跟随系统音频。",
                 confirmText = "知道了",
+                showCancel = false,
                 onConfirm = { showHelp = false },
                 onDismiss = { showHelp = false },
             )
@@ -800,6 +851,7 @@ class MainActivity : AppCompatActivity() {
                 title = "IAG Official Light Stick",
                 message = "版本 ${BuildConfig.VERSION_NAME}\n连接状态：${if (deviceState == LightStickController.State.CONNECTED) "已连接" else "未连接"}\n已保存编排：${arrangements.size} 份",
                 confirmText = "好",
+                showCancel = false,
                 onConfirm = { showSettings = false },
                 onDismiss = { showSettings = false },
             )
@@ -824,12 +876,18 @@ class MainActivity : AppCompatActivity() {
         val selectionAtStart = selectedArrangementId
         refreshJob = lifecycleScope.launch {
             val failures = mutableListOf<ArrangementStorage.ReadFailure>()
-            val loaded = try { withContext(Dispatchers.IO) { arrangementStorage.list { failures.add(it) } } }
+            val loaded = try {
+                withContext(Dispatchers.IO) {
+                    arrangementStorage.listAndRemoveRetiredDemo { failures.add(it) }
+                }
+            }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { log("读取已保存编排失败：${e.message}"); return@launch }
-            arrangements = loaded
             val choice = if (selectedArrangementId != selectionAtStart) selectedArrangementId else preferredId
             val selected = loaded.firstOrNull { it.id == choice } ?: loaded.firstOrNull()
+            val biliProjectChanged = biliProject?.let { it != selected } == true
+            if (biliProjectChanged) stopBiliFollow()
+            arrangements = loaded
             if (selected?.id != selectedArrangementId) {
                 stopArrangement()
                 arrangementPositionMs = 0L
@@ -837,6 +895,7 @@ class MainActivity : AppCompatActivity() {
             }
             selectedArrangementId = selected?.id
             arrangementPositionMs = arrangementPositionMs.coerceIn(0L, selected?.arrangement?.durationMs ?: 0L)
+            if (biliProjectChanged) followNotice = "编排已更新，请重新选择跟随视频。"
             if (failures.isNotEmpty()) {
                 arrangementMessage = "有 ${failures.size} 份编排文件无法读取，原文件已保留"
                 log("无法读取的编排：${failures.joinToString("；") { "${it.fileName}（${it.reason}）" }}")
@@ -980,6 +1039,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playArrangement() {
+        stopBiliFollow()
         if (::stickEffects.isInitialized) stickEffects.stop()
         val project = selectedArrangement() ?: run {
             log("请先导入 Resolve Cue 或灯光工程")
@@ -1003,6 +1063,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pauseArrangement() {
+        if (biliFollower != null) {
+            stopBiliFollow()
+            return
+        }
         if (followActive) stopFollowCapture()
         val project = selectedArrangement()
         if (arrangementPlaying) {
@@ -1023,6 +1087,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopArrangement() {
+        stopBiliFollow()
         if (followActive) stopFollowCapture()
         arrangementPlaying = false
         uiHandler.removeCallbacks(arrangementTicker)
@@ -1045,6 +1110,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun seekArrangement(positionMs: Long) {
         val project = selectedArrangement() ?: return
+        stopBiliFollow()
         if (followActive) {
             stopFollowCapture()
             log("已退出跟随，手动定位")
@@ -1064,20 +1130,24 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopArrangementForManualControl() {
         if (::stickEffects.isInitialized) stickEffects.stop()
+        stopBiliFollow()
         if (arrangementPlaying || activeArrangementEventKey != null) stopArrangement()
     }
 
-    private fun startArrangementForegroundService() {
-        if (deviceState != LightStickController.State.CONNECTED) return
+    private fun startArrangementForegroundService(biliFollow: Boolean = false): Boolean {
+        if (deviceState != LightStickController.State.CONNECTED) return false
         val intent = Intent(this, ArrangementPlaybackService::class.java)
-            .putExtra(ArrangementPlaybackService.EXTRA_TITLE, selectedArrangement()?.name ?: "灯光编排")
+            .putExtra(ArrangementPlaybackService.EXTRA_BILI_FOLLOW, biliFollow)
+        if (!biliFollow) intent.putExtra(ArrangementPlaybackService.EXTRA_TITLE, selectedArrangement()?.name ?: "灯光编排")
         try {
             startForegroundService(intent)
+            return true
         } catch (_: SecurityException) {
             log("蓝牙权限已变化，请重新授权后播放")
         } catch (_: IllegalStateException) {
             log("后台保活暂不可用，请回到应用后重新播放")
         }
+        return false
     }
 
     private fun stopArrangementForegroundService() {
@@ -1265,9 +1335,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun setBaseColor(hex: String) {
         runCatching {
+            lastWheelDragFrameAt = null
             selectedBaseColor = StickProtocol.normalizeColor(hex)
-            currentMode = 1
-            stickEffects.setColor(selectedBaseColor)
+            wheelColorChosen = true
+            applyWheelColor()
         }.onFailure { log(it.message ?: "颜色无效") }
     }
 
@@ -1280,18 +1351,41 @@ class MainActivity : AppCompatActivity() {
 
     private fun dragBaseColor(hex: String) {
         selectedBaseColor = StickProtocol.normalizeColor(hex)
-        currentMode = 1
-        stickEffects.updateColorDrag(selectedBaseColor)
-        setCurrentPreviewColor(StickProtocol.scaleColor(selectedBaseColor, brightness))
+        wheelColorChosen = true
+        val now = SystemClock.uptimeMillis()
+        val last = lastWheelDragFrameAt
+        if (last == null || now - last >= StickEffects.COLOR_DRAG_INTERVAL_MS) {
+            lastWheelDragFrameAt = now
+            applyWheelColor()
+        } else if (!musicActive) {
+            setCurrentPreviewColor(StickProtocol.scaleColor(selectedBaseColor, brightness))
+        }
     }
 
-    private fun selectStickPreset(preset: StickPreset) {
-        runCatching { stickEffects.select(preset, stickPresets) }
+    private fun finishColorDrag() {
+        if (lastWheelDragFrameAt == null) return
+        lastWheelDragFrameAt = null
+        applyWheelColor()
+    }
+
+    private fun applyWheelColor() {
+        if (musicActive) {
+            musicWheelColor = selectedBaseColor
+            renderMusicFrame()
+            return
+        }
+        // Picking from blackout turns the light back on using the chosen color.
+        applyEffect(currentMode.takeIf { it in 1..8 } ?: 1, selectedBaseColor)
+    }
+
+    private fun selectStickPreset(preset: StickPreset, wheelColor: String? = null) {
+        runCatching { stickEffects.select(preset, stickPresets, wheelColor) }
             .onFailure { log(it.message ?: "无法应用灯效") }
     }
 
     private fun chooseEffect(mode: Int) {
-        applyEffect(mode)
+        lastWheelDragFrameAt = null
+        applyEffect(mode, selectedBaseColor.takeIf { wheelColorChosen })
     }
 
     /** Apple Music 播放/暂停大钮：灯亮着则熄灭，已熄灭则恢复常亮；律动激活时先停止律动。 */
@@ -1314,7 +1408,8 @@ class MainActivity : AppCompatActivity() {
         controller.disconnect()
     }
 
-    private fun applyEffect(mode: Int) {
+    private fun applyEffect(mode: Int, wheelColor: String? = null) {
+        val previousPreset = stickEffects.activePreset.takeIf { wheelColor != null && currentMode == mode }
         effectHandler.removeCallbacks(effectTicker)
         stickEffects.stop()
         stopArrangementForManualControl()
@@ -1332,16 +1427,21 @@ class MainActivity : AppCompatActivity() {
             }
             2 -> {
                 selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.RANDOM }
-                    ?: StickPreset("随机", "#000000", StickColorType.RANDOM))
+                    ?: StickPreset("随机", "#000000", StickColorType.RANDOM), wheelColor)
             }
-            3 -> selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.FLASH }
-                ?: StickPreset("闪烁", selectedBaseColor, StickColorType.FLASH, 10))
+            3 -> selectStickPreset(previousPreset ?: stickPresets.firstOrNull { it.colorType == StickColorType.FLASH }
+                ?: StickPreset("闪烁", selectedBaseColor, StickColorType.FLASH, 10), wheelColor)
             4 -> applyHardwareEffect(0x03, 6)
-            5 -> selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.BREATHE }
-                ?: StickPreset("呼吸", selectedBaseColor, StickColorType.BREATHE, 5))
-            7 -> selectStickPreset(stickPresets.firstOrNull { it.colorType == StickColorType.RAINBOW }
-                ?: StickPreset("彩环", selectedBaseColor, StickColorType.RAINBOW, 500))
+            5 -> selectStickPreset(previousPreset ?: stickPresets.firstOrNull { it.colorType == StickColorType.BREATHE }
+                ?: StickPreset("呼吸", selectedBaseColor, StickColorType.BREATHE, 5), wheelColor)
+            7 -> selectStickPreset(previousPreset ?: stickPresets.firstOrNull { it.colorType == StickColorType.RAINBOW }
+                ?: StickPreset("彩环", selectedBaseColor, StickColorType.RAINBOW, 500), wheelColor)
             6, 8 -> {
+                effectColors = when {
+                    wheelColor == null -> StickEffects.RAINBOW_COLORS
+                    mode == 8 -> listOf(wheelColor)
+                    else -> StickEffects.paletteStartingWith(wheelColor)
+                }
                 effectTick = 0
                 if (controller.state == LightStickController.State.CONNECTED) controller.setKeepAlive(true)
                 effectTicker.run()
@@ -1353,14 +1453,6 @@ class MainActivity : AppCompatActivity() {
         val color = StickProtocol.normalizeColor(selectedBaseColor)
         setCurrentPreviewColor(color)
         if (controller.state == LightStickController.State.CONNECTED) controller.setHardwareEffect(command, color, frequency)
-    }
-
-    /** Existing extra single-stick patterns; the preset buttons use StickEffects independently. */
-    private fun renderEffect(mode: Int, tick: Int, baseColor: String): String = when (mode) {
-        2 -> rainbowColors.random()
-        6, 7 -> rainbowColors[tick % rainbowColors.size]
-        8 -> if (tick % 3 == 2) "#000000" else rainbowColors.random()
-        else -> baseColor
     }
 
     private fun randomMusicColor(): String = musicPaletteColor((Math.random() * musicPalette.size).toInt())
@@ -1432,6 +1524,9 @@ class MainActivity : AppCompatActivity() {
             REQUEST_CAPTURE -> {
                 captureAuthorizationPending = false
                 if (resultCode != RESULT_OK || data == null) {
+                    if (pendingManualFollow || pendingCaptureMode == CaptureService.MODE_SYNC) {
+                        followNotice = "未允许系统播放音频捕获，可继续手动播放编排。"
+                    }
                     pendingRecordRefId = ""
                     pendingManualFollow = false
                     log("系统播放音频捕获授权被拒绝")
@@ -1455,6 +1550,7 @@ class MainActivity : AppCompatActivity() {
         pendingRecordRefId = ""
         val manualFollow = pendingManualFollow
         pendingManualFollow = false
+        if (biliFollower != null) return
         runCatching {
             val kind = CaptureRouting.resolve(pendingCaptureMode, recordRefId, manualFollow)
             if (kind == CaptureKind.REFERENCE) {
@@ -1473,6 +1569,7 @@ class MainActivity : AppCompatActivity() {
             musicActive = true
             latestMusicLevel = 0
             musicPaletteIndex = -1
+            musicWheelColor = selectedBaseColor.takeIf { wheelColorChosen }
             controller.setKeepAlive(true)
             musicHandler.removeCallbacks(musicColorTicker)
             musicHandler.post(musicColorTicker)
@@ -1488,10 +1585,158 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---------- 视频跟随（JIHUA.md §1） ----------
+    // ---------- 视频跟随 ----------
+
+    private fun chooseBiliFollow() {
+        if (!canRequestFollowPermission()) return
+        val project = selectedStored() ?: return
+        if (BiliMediaSessionFollower.hasAccess(this)) {
+            startBiliFollow(project)
+            return
+        }
+        biliSettingsProject = project
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val component = ComponentName(this, BiliNotificationListenerService::class.java).flattenToString()
+            val detail = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component)
+            if (runCatching { biliSettingsLauncher.launch(detail) }.isSuccess) return
+        }
+        runCatching { biliSettingsLauncher.launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            .onFailure {
+                biliSettingsProject = null
+                followNotice = "无法打开系统设置。可在系统设置中搜索「通知使用权」。"
+            }
+    }
+
+    private fun startBiliFollow(project: StoredArrangement) {
+        if (captureAuthorizationPending || recordingRefId != null) {
+            followNotice = "请先完成系统授权或停止录制参考指纹。"
+            return
+        }
+        if (project != selectedStored() || project.arrangement.durationMs <= 0L) return
+        stopBiliFollow()
+        stopFollowCapture()
+        stopMusicCapture(false, restoreColor = false)
+        stickEffects.stop()
+        uiHandler.removeCallbacks(arrangementTicker)
+        stopArrangementForegroundService()
+        arrangementPlaying = false
+        resetBiliOutputPhase()
+
+        biliProject = project
+        val follower = BiliMediaSessionFollower(
+            applicationContext,
+            uiHandler,
+            project.arrangement.durationMs,
+            arrangementPositionMs,
+            BiliVideoRef.parse(project.arrangement.videoUrl),
+            ::applyBiliReading,
+        )
+        biliFollower = follower
+        follower.start()
+    }
+
+    private fun showBiliConfirmation() {
+        biliConfirmation = biliFollower?.beginConfirmation()
+    }
+
+    private fun adjustFollowOffset(deltaMs: Long) {
+        val follower = biliFollower
+        if (follower != null) follower.adjustOffset(deltaMs)
+        else followEngine?.let { followOffsetMs = it.adjustOffset(deltaMs) }
+    }
+
+    private fun applyBiliReading(reading: BiliFollowReading) {
+        val project = biliProject ?: return
+        if (reading.status == BiliFollowStatus.ACCESS_REVOKED) {
+            stopBiliFollow()
+            followNotice = "通知使用权已撤销，跟随已停止。"
+            return
+        }
+        if (biliConfirmation != null && biliConfirmation != reading.generation) biliConfirmation = null
+        val wasPlaying = arrangementPlaying
+        val previous = biliReading
+        biliReading = reading
+        arrangementPositionMs = reading.positionMs
+        arrangementPlaying = reading.status == BiliFollowStatus.PLAYING
+        if (reading.emitFrame) {
+            if (reading.forceOutput) resetBiliOutputPhase()
+            renderArrangementPosition(project.arrangement, reading.positionMs, reading.forceOutput)
+        }
+        if (wasPlaying && !arrangementPlaying) resetBiliOutputPhase()
+        if (previous?.status != reading.status || previous.confirmed != reading.confirmed) {
+            updateBiliPlaybackService()
+        }
+    }
+
+    private fun resetBiliOutputPhase() {
+        effectHandler.removeCallbacks(effectTicker)
+        controller.setKeepAlive(false)
+        activeArrangementEventKey = null
+        rrnnLastCue = null
+        rrnnLastFrame = null
+        resolveOutput.reset()
+    }
+
+    private fun updateBiliPlaybackService() {
+        val reading = biliReading ?: return
+        val needsService = reading.confirmed && reading.status != BiliFollowStatus.ENDED &&
+            reading.status != BiliFollowStatus.STOPPED && deviceState == LightStickController.State.CONNECTED
+        if (!needsService) {
+            stopBiliPlaybackService()
+        } else if (inForeground && !biliPlaybackServiceStarted) {
+            biliPlaybackServiceStarted = startArrangementForegroundService(biliFollow = true)
+        }
+    }
+
+    private fun stopBiliPlaybackService() {
+        if (!biliPlaybackServiceStarted) return
+        biliPlaybackServiceStarted = false
+        stopArrangementForegroundService()
+    }
+
+    private fun stopBiliFollow() {
+        biliSettingsProject = null
+        biliConfirmation = null
+        followNotice = null
+        val follower = biliFollower ?: return
+        biliFollower = null
+        follower.stop()
+        biliProject = null
+        biliReading = null
+        arrangementPlaying = false
+        resetBiliOutputPhase()
+        stopBiliPlaybackService()
+    }
+
+    private fun biliStatusUi(reading: BiliFollowReading): AmFollowStatus = when (reading.status) {
+        BiliFollowStatus.PLAYING -> AmFollowStatus("B站跟随", Color(0xFF34C759))
+        BiliFollowStatus.CONFIRM_VIDEO -> AmFollowStatus("待确认", Color(0xFFFF9500))
+        BiliFollowStatus.PAUSED -> AmFollowStatus("已暂停", Color(0xFFFF9500))
+        BiliFollowStatus.ENDED -> AmFollowStatus("已结束", Color(0xFF8E8E93))
+        BiliFollowStatus.VIDEO_MISMATCH -> AmFollowStatus("视频不符", Color(0xFFFF3B30))
+        else -> AmFollowStatus("等待", Color(0xFF8E8E93))
+    }
+
+    private fun biliHint(reading: BiliFollowReading): String = when (reading.status) {
+        BiliFollowStatus.WAITING_FOR_LISTENER -> "等待系统连接通知监听服务。"
+        BiliFollowStatus.ACCESS_REVOKED -> "通知使用权已撤销。"
+        BiliFollowStatus.NO_SESSION -> "请在正式版 B 站播放与编排对应的视频。"
+        BiliFollowStatus.MULTIPLE_SESSIONS -> "发现多个 B 站播放会话。请关掉其他播放窗口后再确认。"
+        BiliFollowStatus.VIDEO_MISMATCH -> "B 站提供的视频标识与编排不符，已停止输出。"
+        BiliFollowStatus.CONFIRM_VIDEO -> "回到这里确认当前视频与编排相符。"
+        BiliFollowStatus.NO_POSITION -> "B 站暂未提供可信进度。可在 B 站暂停再继续，等它发布进度。"
+        BiliFollowStatus.BUFFERING -> "B 站缓冲中，已保持当前位置。"
+        BiliFollowStatus.STOPPED -> "B 站已停止播放，已保持当前位置。"
+        BiliFollowStatus.ENDED -> "已到编排末尾。"
+        BiliFollowStatus.PLAYING, BiliFollowStatus.PAUSED ->
+            "换视频或换分 P 后请重新确认，B 站有时不会更新视频标识。"
+    }
 
     private fun onFollowToggle() {
-        if (followActive) {
+        if (biliFollower != null) {
+            stopBiliFollow()
+        } else if (followActive) {
             stopFollowCapture()
             log("跟随已停止，转手动播放")
             if (arrangementPlaying) {
@@ -1501,34 +1746,83 @@ class MainActivity : AppCompatActivity() {
                 uiHandler.post(arrangementTicker)
             }
         } else {
+            followNotice = null
             showFollowDialog = true
         }
     }
 
+    private fun canRequestFollowPermission(): Boolean {
+        if (captureAuthorizationPending || biliSettingsProject != null || recordingRefId != null) {
+            followNotice = "请先完成系统授权或停止录制参考指纹。"
+            return false
+        }
+        return true
+    }
+
     private fun startFollow() {
-        stickEffects.stop(); effectHandler.removeCallbacks(effectTicker)
-        val project = selectedArrangement() ?: run {
-            log("请先选择灯光工程")
+        if (!canRequestFollowPermission()) return
+        val project = selectedStored() ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            followNotice = "系统播放音频捕获需要 Android 10 或更高版本。"
             return
         }
+        if (hasAudioPermission()) {
+            requestFollowProjection(project.arrangement)
+            return
+        }
+
+        audioPermissionProject = project
+        captureAuthorizationPending = true
+        val history = getSharedPreferences("permission_requests", Context.MODE_PRIVATE)
+        val permission = Manifest.permission.RECORD_AUDIO
+        runCatching {
+            if (history.getBoolean("record_audio_requested", false) && !shouldShowRequestPermissionRationale(permission)) {
+                audioSettingsLauncher.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+            } else {
+                history.edit().putBoolean("record_audio_requested", true).apply()
+                audioPermissionLauncher.launch(permission)
+            }
+        }.onFailure {
+            audioPermissionProject = null
+            captureAuthorizationPending = false
+            followNotice = "无法打开系统录音授权。可在应用详情的「权限」中查看。"
+        }
+    }
+
+    private fun hasAudioPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun finishAudioPermissionRequest() {
+        val project = audioPermissionProject ?: return
+        audioPermissionProject = null
+        captureAuthorizationPending = false
+        if (project != selectedStored()) return
+        if (hasAudioPermission()) {
+            requestFollowProjection(project.arrangement)
+        } else {
+            followNotice = "未允许录音。可继续手动播放或用通知使用权跟随 B 站。"
+        }
+    }
+
+    private fun requestFollowProjection(project: LightingArrangement) {
+        stopBiliFollow()
+        stickEffects.stop()
+        effectHandler.removeCallbacks(effectTicker)
         val refId = LibrarySync.refIdFor(project.videoUrl, project.name)
         val hasRef = File(filesDir, "ref_$refId.bin").exists()
         if (musicActive) stopMusicCapture(false)
-        ensureCapturePerms {
-            pendingRecordRefId = ""
-            pendingManualFollow = !hasRef
-            if (hasRef) {
-                pendingCaptureMode = CaptureService.MODE_SYNC
-                pendingFollowRefId = refId
-            } else {
-                // 降级（JIHUA 第二级）：无指纹库 → 手动对齐，用音乐调光回路的电平做静音判定
-                pendingCaptureMode = CaptureService.MODE_MUSIC
+        captureAuthorizationPending = true
+        pendingRecordRefId = ""
+        pendingManualFollow = !hasRef
+        pendingCaptureMode = if (hasRef) CaptureService.MODE_SYNC else CaptureService.MODE_MUSIC
+        pendingFollowRefId = if (hasRef) refId else ""
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        log(if (hasRef) "请求系统播放音频捕获授权（跟随模式）" else "无参考指纹库，进入手动对齐跟随")
+        runCatching { startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CAPTURE) }
+            .onFailure {
+                captureAuthorizationPending = false
+                followNotice = "无法打开系统播放音频捕获授权。"
             }
-            val manager = getSystemService(MediaProjectionManager::class.java)
-            log(if (hasRef) "请求系统播放音频捕获授权（跟随模式）" else "无参考指纹库，进入手动对齐跟随")
-            runCatching { startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CAPTURE) }
-                .onFailure { captureAuthorizationPending = false; log("无法请求系统音频捕获授权：${it.message}") }
-        }
     }
 
     private fun startFollowCapture(resultCode: Int, data: Intent) {
@@ -1557,6 +1851,7 @@ class MainActivity : AppCompatActivity() {
     /** 手动对齐跟随（无指纹库降级）：武装监听，视频出声瞬间从当前进度开始外推。 */
     /** 参考指纹录制：把工程视频在 B 站完整播放一遍，录下 IAGREF1；之后跟随升级为自动对齐（可拖动）。 */
     private fun startRecordRef(stored: StoredArrangement) {
+        stopBiliFollow()
         stickEffects.stop(); effectHandler.removeCallbacks(effectTicker)
         selectArrangement(stored.id)
         if (followActive) stopFollowCapture()
@@ -1749,11 +2044,23 @@ class MainActivity : AppCompatActivity() {
         outState.putString("followRef", pendingFollowRefId)
         outState.putString("recordRef", pendingRecordRefId)
         outState.putBoolean("manualFollow", pendingManualFollow)
-        outState.putBoolean("capturePending", captureAuthorizationPending)
+        outState.putBoolean("capturePending", captureAuthorizationPending && audioPermissionProject == null)
         outState.putString("exportId", pendingExportId)
         outState.putStringArrayList("incomingUris", ArrayList(pendingImports.map { it.uri.toString() }))
         outState.putStringArrayList("incomingIds", ArrayList(pendingImports.map { it.requestId }))
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        inForeground = true
+        biliFollower?.refresh()
+        updateBiliPlaybackService()
+    }
+
+    override fun onPause() {
+        inForeground = false
+        super.onPause()
     }
 
     override fun onStop() {
@@ -1762,6 +2069,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopBiliFollow()
         if (::stickEffects.isInitialized) stickEffects.disconnect()
         incomingImportJob?.cancel()
         arrangementPlaying = false

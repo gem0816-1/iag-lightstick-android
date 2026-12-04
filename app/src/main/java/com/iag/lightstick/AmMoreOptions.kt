@@ -2,9 +2,6 @@ package com.iag.lightstick
 
 import dev.amenhancer.glass.LiquidMotion
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
@@ -22,6 +19,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.BubbleChart
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Info
@@ -30,7 +28,9 @@ import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -115,22 +115,19 @@ fun AmMoreOptions(backdrop: Backdrop, visible: Boolean, settings: GlassSettings,
     onSettings: (GlassSettings) -> Unit, onGlassSettings: () -> Unit,
     onSync: () -> Unit, onHelp: () -> Unit, onAbout: () -> Unit, onDismiss: () -> Unit,
     onCheckUpdate: (() -> Unit)? = null) {
-    AnimatedVisibility(visible, enter = fadeIn(LiquidMotion.enter()), exit = fadeOut(LiquidMotion.exit())) {
-        Box(Modifier.fillMaxSize().clickable(interactionSource = null, indication = null, onClick = onDismiss)) {
-            ReadableGlass(backdrop, Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(top = 64.dp, end = 16.dp)
-                .widthIn(max = 300.dp).fillMaxWidth(0.78f)
-                .animateEnterExit(enter = scaleIn(LiquidMotion.panel(), initialScale = 0.92f, transformOrigin = TransformOrigin(1f, 0f)),
-                    exit = scaleOut(LiquidMotion.exit(), targetScale = 0.95f, transformOrigin = TransformOrigin(1f, 0f)))
-                .clickable(interactionSource = null, indication = null) {}) {
-                Column(Modifier.padding(vertical = 6.dp)) {
-                    GlassToggle("液态玻璃", settings.enabled) { onSettings(settings.copy(enabled = it)) }
-                    MenuAction("玻璃参数", Icons.Outlined.Tune, onGlassSettings, trailing = true)
-                    MenuDivider()
-                    MenuAction("刷新在线曲库", Icons.Outlined.Sync, onSync)
-                    MenuAction("使用说明", Icons.AutoMirrored.Outlined.HelpOutline, onHelp)
-                    onCheckUpdate?.let { MenuAction("检查更新", Icons.Outlined.SystemUpdate, it) }
-                    MenuAction("关于本 App", Icons.Outlined.Info, onAbout)
-                }
+    AmMessageOverlay(visible, onDismiss, alignment = Alignment.TopEnd, dim = 0.12f) {
+        AmMessageSurface(backdrop, "更多选项", Modifier.systemBarsPadding().padding(top = 64.dp, end = 16.dp)
+            .widthIn(max = 300.dp).fillMaxWidth(0.78f)
+            .animateEnterExit(enter = scaleIn(LiquidMotion.panel(), initialScale = 0.92f, transformOrigin = TransformOrigin(1f, 0f)),
+                exit = scaleOut(LiquidMotion.exit(), targetScale = 0.95f, transformOrigin = TransformOrigin(1f, 0f)))) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 6.dp)) {
+                GlassToggle("液态玻璃", settings.enabled) { onSettings(settings.copy(enabled = it)) }
+                MenuAction("玻璃参数", Icons.Outlined.Tune, onGlassSettings, trailing = true)
+                MenuDivider()
+                MenuAction("刷新在线曲库", Icons.Outlined.Sync, onSync)
+                MenuAction("使用说明", Icons.AutoMirrored.Outlined.HelpOutline, onHelp)
+                onCheckUpdate?.let { MenuAction("检查更新", Icons.Outlined.SystemUpdate, it) }
+                MenuAction("关于本 App", Icons.Outlined.Info, onAbout)
             }
         }
     }
@@ -150,39 +147,41 @@ private fun GlassRange(title: String, value: Int, range: IntRange, unit: String,
 @Composable
 fun AmGlassSettingsPanel(backdrop: Backdrop, visible: Boolean, settings: GlassSettings,
     onSettings: (GlassSettings) -> Unit, onDismiss: () -> Unit) {
-    AnimatedVisibility(visible, enter = fadeIn(LiquidMotion.enter()), exit = fadeOut(LiquidMotion.exit())) {
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.16f))
-            .clickable(interactionSource = null, indication = null, onClick = onDismiss)) {
-            ReadableGlass(backdrop, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().statusBarsPadding()
-                .padding(12.dp).widthIn(max = 520.dp).fillMaxWidth()
-                .animateEnterExit(enter = slideInVertically(LiquidMotion.panel()) { it / 3 },
-                    exit = slideOutVertically(LiquidMotion.exit()) { it / 3 })
-                .clickable(interactionSource = null, indication = null) {}) {
-                Column(Modifier.heightIn(max = 680.dp).verticalScroll(rememberScrollState()).padding(vertical = 10.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        GlassLabel("液态玻璃", Modifier.weight(1f), size = 22, bold = true)
-                        Box(Modifier.size(44.dp).clickable(onClick = onDismiss), contentAlignment = Alignment.Center) {
-                            GlassGlyph(Icons.Outlined.Close, "关闭", Modifier.size(22.dp))
-                        }
+    var showOpticalPreview by remember(visible, settings.enabled) { mutableStateOf(false) }
+    AmMessageOverlay(visible, onDismiss, alignment = Alignment.BottomCenter, dim = 0.16f) {
+        AmMessageSurface(backdrop, "玻璃参数", Modifier.systemBarsPadding()
+            .padding(12.dp).widthIn(max = 520.dp).fillMaxWidth()
+            .animateEnterExit(enter = slideInVertically(LiquidMotion.panel()) { it / 3 },
+                exit = slideOutVertically(LiquidMotion.exit()) { it / 3 })) {
+            Column(Modifier.heightIn(max = 680.dp).verticalScroll(rememberScrollState()).padding(vertical = 10.dp)) {
+                Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    GlassLabel("玻璃参数", Modifier.weight(1f), size = 22, bold = true)
+                    Box(Modifier.size(48.dp).clickable(role = Role.Button, onClick = onDismiss), contentAlignment = Alignment.Center) {
+                        GlassGlyph(Icons.Outlined.Close, "关闭", Modifier.size(22.dp))
                     }
-                    GlassToggle("液态玻璃", settings.enabled) { onSettings(settings.copy(enabled = it)) }
-                    if (settings.enabled) {
-                        GlassToggle("随滚动收缩", settings.collapseEnabled) { onSettings(settings.copy(collapseEnabled = it)) }
-                        MenuDivider()
-                        GlassRange("底部距离", settings.bottomGapDp, 0..48, " dp") { onSettings(settings.copy(bottomGapDp = it)) }
-                        GlassRange("背景模糊", settings.blurDp, 0..24, " dp") { onSettings(settings.copy(blurDp = it)) }
-                        if (settings.collapseEnabled) {
-                            MenuDivider()
-                            GlassRange("收缩回弹", settings.collapseRebound, 0..200, "%") { onSettings(settings.copy(collapseRebound = it)) }
-                            GlassRange("展开回弹", settings.expandRebound, 0..200, "%") { onSettings(settings.copy(expandRebound = it)) }
-                            GlassRange("迷你条回弹", settings.miniRebound, 0..200, "%") { onSettings(settings.copy(miniRebound = it)) }
-                            GlassRange("迷你条下沉", settings.miniSinkDp, 0..16, " dp") { onSettings(settings.copy(miniSinkDp = it)) }
-                        }
-                    }
+                }
+                GlassToggle("随滚动收缩", settings.collapseEnabled) { onSettings(settings.copy(collapseEnabled = it)) }
+                MenuDivider()
+                GlassRange("底部距离", settings.bottomGapDp, 0..48, " dp") { onSettings(settings.copy(bottomGapDp = it)) }
+                GlassRange("背景模糊", settings.blurDp, 0..24, " dp") { onSettings(settings.copy(blurDp = it)) }
+                if (settings.enabled) {
+                    MenuAction(
+                        if (showOpticalPreview) "关闭光学预览" else "光学玻璃预览",
+                        Icons.Outlined.BubbleChart,
+                        { showOpticalPreview = !showOpticalPreview },
+                    )
+                    if (showOpticalPreview) OpticalGlassPreview(settings)
+                }
+                if (settings.collapseEnabled) {
                     MenuDivider()
-                    Box(Modifier.fillMaxWidth().clickable { onSettings(GlassSettings()) }.padding(17.dp), contentAlignment = Alignment.Center) {
-                        GlassLabel("恢复默认", color = MenuBlue)
-                    }
+                    GlassRange("收缩回弹", settings.collapseRebound, 0..200, "%") { onSettings(settings.copy(collapseRebound = it)) }
+                    GlassRange("展开回弹", settings.expandRebound, 0..200, "%") { onSettings(settings.copy(expandRebound = it)) }
+                    GlassRange("迷你条回弹", settings.miniRebound, 0..200, "%") { onSettings(settings.copy(miniRebound = it)) }
+                    GlassRange("迷你条下沉", settings.miniSinkDp, 0..16, " dp") { onSettings(settings.copy(miniSinkDp = it)) }
+                }
+                MenuDivider()
+                Box(Modifier.fillMaxWidth().clickable { onSettings(GlassSettings(enabled = settings.enabled)) }.padding(17.dp), contentAlignment = Alignment.Center) {
+                    GlassLabel("恢复默认", color = amMessageAccent(destructive = false))
                 }
             }
         }

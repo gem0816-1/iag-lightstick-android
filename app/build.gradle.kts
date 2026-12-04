@@ -13,8 +13,8 @@ android {
         applicationId = "com.iag.lightstick"
         minSdk = 26
         targetSdk = 36
-        versionCode = 43
-        versionName = "0.9.33"
+        versionCode = 49
+        versionName = "0.9.39"
         val publicOrigin = "https://iag-lightstick-download.pages.dev"
         buildConfigField("String", "LIGHTAPP_BASE_URL", "\"$publicOrigin/\"")
         buildConfigField("String", "IAG_CLOUD_BASE_URL", "\"$publicOrigin/\"")
