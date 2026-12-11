@@ -50,6 +50,7 @@ internal fun AppUpdateDialog(backdrop: Backdrop, visible: Boolean, onDismiss: ()
     val scope = rememberCoroutineScope()
     val source = remember { AppUpdateSource(BuildConfig.IAG_UPDATE_BASE_URL) }
     var update by remember { mutableStateOf<AppUpdate?>(null) }
+    var announcements by remember { mutableStateOf(emptyList<String>()) }
     var readyFile by remember { mutableStateOf<File?>(null) }
     var busy by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("正在检查更新…") }
@@ -89,8 +90,14 @@ internal fun AppUpdateDialog(backdrop: Backdrop, visible: Boolean, onDismiss: ()
 
     LaunchedEffect(source) {
         try {
-            update = withContext(Dispatchers.IO) { source.latest(BuildConfig.VERSION_CODE.toLong()) }
-            status = update?.let { "可更新到 v${it.versionName}。" } ?: "已是最新版本。"
+            when (val result = withContext(Dispatchers.IO) { source.checkForUpdate(BuildConfig.VERSION_CODE.toLong()) }) {
+                AppUpdateCheck.NoStableRelease -> status = "暂无正式版"
+                is AppUpdateCheck.Success -> {
+                    update = result.update
+                    announcements = result.announcements
+                    status = result.update?.let { "可更新到 v${it.versionName}。" } ?: "已是最新版本。"
+                }
+            }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
@@ -113,6 +120,7 @@ internal fun AppUpdateDialog(backdrop: Backdrop, visible: Boolean, onDismiss: ()
                 val next = update
                 if (next != null) {
                     CloudAction(if (readyFile != null) "继续安装" else "下载并安装", !busy) {
+                        if (busy) return@CloudAction
                         val existing = readyFile
                         if (existing?.isFile == true) {
                             installFile(existing)
@@ -140,6 +148,12 @@ internal fun AppUpdateDialog(backdrop: Backdrop, visible: Boolean, onDismiss: ()
                                 }
                             }
                         }
+                    }
+                }
+                if (announcements.isNotEmpty()) {
+                    BasicText("更新公告", style = TextStyle(color = colors.ink, fontSize = 16.sp))
+                    announcements.forEach { announcement ->
+                        BasicText(announcement, style = TextStyle(color = colors.ink, fontSize = 14.sp))
                     }
                 }
                 CloudAction("关闭", true, onDismiss)

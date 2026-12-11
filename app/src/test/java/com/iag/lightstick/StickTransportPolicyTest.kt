@@ -138,6 +138,46 @@ class StickTransportPolicyTest {
         }
     }
 
+    @Test fun slowGattWritesOnlyTheNewestWaitingCueAfterDiscreteCommands() {
+        val sent = mutableListOf<String>()
+        var bound = false
+        val queue = StickWriteQueue({ sent += StickProtocol.hex(it); true }, capacity = 3)
+        val first = StickProtocol.color("#F00")
+        val latest = StickProtocol.flash("#0F0", 6)
+        val area = StickProtocol.areaCode(7)
+        queue.openSession()
+        queue.offerLatestTimeline(first)
+        queue.offer(area) { bound = true }
+        repeat(100) { queue.offerLatestTimeline(StickProtocol.color("#00F")) }
+        queue.offerLatestTimeline(latest)
+        assertEquals(listOf(StickProtocol.hex(first)), sent)
+        assertEquals(3, queue.queuedCount)
+
+        queue.complete(true)
+        assertFalse(bound)
+        assertEquals(listOf(first, area).map(StickProtocol::hex), sent)
+        queue.complete(true)
+        assertTrue(bound)
+        assertEquals(listOf(first, area, latest).map(StickProtocol::hex), sent)
+        queue.complete(true)
+        assertFalse(queue.awaitingSuccess)
+    }
+
+    @Test fun stoppingPlaybackDropsItsPendingCueAndRetainsManualWrites() {
+        val sent = mutableListOf<String>()
+        val queue = StickWriteQueue({ sent += StickProtocol.hex(it); true })
+        val first = StickProtocol.color("#F00")
+        val manual = StickProtocol.color("#000")
+        queue.openSession()
+        queue.offerLatestTimeline(first)
+        queue.offerLatestTimeline(StickProtocol.breathe("#00F", 5))
+        queue.cancelTimeline()
+        queue.offer(manual)
+        queue.complete(true)
+        queue.complete(true)
+        assertEquals(listOf(first, manual).map(StickProtocol::hex), sent)
+    }
+
     @Test fun immediateGattRejectionAndCapacityOverflowCloseSession() {
         val failures = mutableListOf<String>()
         val rejected = StickWriteQueue({ false }, { failures += it })

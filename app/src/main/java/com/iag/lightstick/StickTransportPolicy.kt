@@ -79,8 +79,8 @@ data class StickNotificationSnapshot(val receivedAtMs: Long, val rawHex: String,
 }
 
 /**
- * A success-acknowledged FIFO. Failure/timeout latches the queue closed until a new session;
- * it never releases a pending write merely because a timer elapsed and then overlaps it.
+ * One acknowledged GATT write at a time. Discrete commands stay ordered, while only the
+ * latest waiting timeline state is useful after the pending write completes.
  */
 class StickWriteQueue(
     private val write: (ByteArray) -> Boolean,
@@ -88,15 +88,19 @@ class StickWriteQueue(
     private val capacity: Int = 256,
 ) {
     init { require(capacity > 0) }
-    private val queued = ArrayDeque<ByteArray>()
-    private var pending: ByteArray? = null
+    private class Write(val frame: ByteArray, val onSuccess: (() -> Unit)? = null)
+    private val queued = ArrayDeque<Write>()
+    private var latestTimeline: Write? = null
+    private var pending: Write? = null
     var ready: Boolean = false
         private set
-    val queuedCount: Int get() = queued.size + if (pending == null) 0 else 1
+    val queuedCount: Int get() = queued.size + (if (pending == null) 0 else 1) +
+        (if (latestTimeline == null) 0 else 1)
     val awaitingSuccess: Boolean get() = pending != null
 
     @Synchronized fun openSession() {
         queued.clear()
+        latestTimeline = null
         pending = null
         ready = true
     }
@@ -104,26 +108,46 @@ class StickWriteQueue(
     @Synchronized fun closeSession() {
         ready = false
         queued.clear()
+        latestTimeline = null
         pending = null
     }
 
-    @Synchronized fun offer(frame: ByteArray): Boolean {
+    fun offer(frame: ByteArray): Boolean = offer(frame, null)
+
+    @Synchronized internal fun offer(frame: ByteArray, onSuccess: (() -> Unit)?): Boolean {
         require(StickProtocol.validateFrame(frame)) { "拒绝发送无效协议帧" }
         if (!ready) return false
-        if (queuedCount >= capacity) {
+        if (queued.size + (if (pending == null) 0 else 1) >= capacity) {
             fail("发送队列已满，控制会话已停止")
             return false
         }
-        queued.addLast(frame.copyOf())
+        queued.addLast(Write(frame.copyOf(), onSuccess))
         pump()
         return ready
     }
 
-    @Synchronized fun complete(success: Boolean) {
-        if (!ready || pending == null) return
-        if (!success) { fail("荧光棒写入失败，控制会话已停止"); return }
-        pending = null
+    @Synchronized internal fun offerLatestTimeline(frame: ByteArray): Boolean {
+        require(StickProtocol.validateFrame(frame)) { "拒绝发送无效协议帧" }
+        if (!ready) return false
+        latestTimeline = Write(frame.copyOf())
         pump()
+        return ready
+    }
+
+    @Synchronized internal fun cancelTimeline() { latestTimeline = null }
+
+    @Synchronized fun complete(success: Boolean) {
+        val finished = pending ?: return
+        if (!ready) return
+        if (!success) { fail("荧光棒写入失败，控制会话已停止"); return }
+        try {
+            finished.onSuccess?.invoke()
+        } finally {
+            if (pending === finished) {
+                pending = null
+                pump()
+            }
+        }
     }
 
     @Synchronized fun timeout() {
@@ -131,10 +155,10 @@ class StickWriteQueue(
     }
 
     private fun pump() {
-        if (!ready || pending != null || queued.isEmpty()) return
-        val next = queued.removeFirst()
+        if (!ready || pending != null) return
+        val next = queued.removeFirstOrNull() ?: latestTimeline?.also { latestTimeline = null } ?: return
         pending = next
-        val accepted = try { write(next.copyOf()) } catch (_: Exception) { false }
+        val accepted = try { write(next.frame.copyOf()) } catch (_: Exception) { false }
         if (!accepted && pending === next) fail("GATT 未接受写入，控制会话已停止")
     }
 

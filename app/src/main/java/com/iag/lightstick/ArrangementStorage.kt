@@ -179,18 +179,31 @@ data class LightingArrangement(
 
 /** rrnn != null 时为 RRNN 官方载荷（jiaoben.js schema v2），播放走 StageCompile；arrangement 仅作展示。 */
 data class StoredArrangement(val id: String, val arrangement: LightingArrangement,
-    val rrnn: RrnnPayload? = null, val resolve: ResolveCueSheet? = null)
+    val rrnn: RrnnPayload? = null, val resolve: ResolveCueSheet? = null) {
+    internal val timing by lazy { ArrangementTiming(this) }
+}
 
 internal data class ArrangementDocument(val arrangement: LightingArrangement,
     val rrnn: RrnnPayload? = null, val resolve: ResolveCueSheet? = null) {
     fun stored(id: String) = StoredArrangement(id, arrangement, rrnn, resolve)
 }
 
+private const val CLOUD_PROJECT_JSON = "iag_cloud_project_json"
+
+private fun JSONObject.cloudProjectJson(): String? =
+    if (length() == 2 && has("video_url")) opt(CLOUD_PROJECT_JSON) as? String else null
+
 /** Decode for playback/display; storage and sharing retain the complete original document. */
 internal object ArrangementDocuments {
-    fun decode(text: String): ArrangementDocument {
+    fun decode(text: String, readCloudRecord: Boolean = false): ArrangementDocument {
         val json = text.removePrefix("\uFEFF")
         val root = JSONObject(json)
+        val cloudProject = if (readCloudRecord) root.cloudProjectJson() else null
+        if (cloudProject != null) {
+            val resolved = ResolveCueSheet.fromJson(cloudProject)
+            val videoUrl = requireCloudVideoUrl(root.get("video_url") as String)
+            return ArrangementDocument(resolved.toDisplayArrangement().copy(videoUrl = videoUrl), resolve = resolved)
+        }
         return when {
             root.optInt("schemaVersion", -1) == 2 -> RrnnPayload.fromJson(json).let { ArrangementDocument(it.toDisplayArrangement(), rrnn = it) }
             root.has("cues") && root.has("fps") && !root.has("tracks") -> ResolveCueSheet.fromJson(json).let { ArrangementDocument(it.toDisplayArrangement(), resolve = it) }
@@ -215,7 +228,7 @@ class ArrangementStorage internal constructor(private val directory: File) {
             runCatching {
                 // Limits apply at untrusted import/network boundaries, not to existing user files.
                 val text = file.readText(Charsets.UTF_8)
-                ArrangementDocuments.decode(text).stored(file.nameWithoutExtension)
+                ArrangementDocuments.decode(text, readCloudRecord = true).stored(file.nameWithoutExtension)
             }.onFailure { error ->
                 // 损坏工程不删除、不改写，只上报让用户知晓（审计 P1：损坏私有工程反馈）。
                 onReadFailure?.invoke(ReadFailure(file.name, (error.message ?: error.javaClass.simpleName).take(120)))
@@ -232,24 +245,38 @@ class ArrangementStorage internal constructor(private val directory: File) {
         }
     }
 
-    fun importJson(json: String, requestId: String? = null, replaceExisting: Boolean = false): StoredArrangement = synchronized(LOCK) {
+    fun importJson(json: String, requestId: String? = null, replaceExisting: Boolean = false): StoredArrangement =
+        importRecord(json, requestId, replaceExisting, readCloudRecord = false)
+
+    internal fun saveCloudDownload(id: String, download: CloudArrangementDownload): StoredArrangement {
+        // Keep the video and original cue JSON in the same atomic write.
+        val record = download.videoUrl?.let { videoUrl ->
+            JSONObject().put(CLOUD_PROJECT_JSON, download.projectJson).put("video_url", videoUrl).toString()
+        } ?: download.projectJson
+        return importRecord(record, id, replaceExisting = true, readCloudRecord = download.videoUrl != null)
+    }
+
+    private fun importRecord(json: String, requestId: String?, replaceExisting: Boolean, readCloudRecord: Boolean): StoredArrangement = synchronized(LOCK) {
         // A restored external-import request reuses its private ID, preventing rotation duplicates.
         if (requestId != null) require(requestId.matches(Regex("[0-9a-fA-F-]{36}"))) { "导入请求标识无效" }
         val id = requestId ?: UUID.randomUUID().toString()
         val target = File(directory, "$id.json")
         if (requestId != null && target.exists()) {
             val existing = target.readText(Charsets.UTF_8)
-            if (!replaceExisting || json == existing) return@synchronized decodeImport(existing).stored(id)
+            if (!replaceExisting || json == existing) {
+                return@synchronized decodeImport(existing, readCloudRecord = true).stored(id)
+            }
         }
         // Validate a new cloud revision before replacing the previous offline copy.
-        val parsed = decodeImport(json)
+        val parsed = decodeImport(json, readCloudRecord)
         AtomicFiles.text(target, json)
         parsed.stored(id)
     }
 
     fun rawJson(id: String): String = synchronized(LOCK) {
         require(id.matches(Regex("[0-9a-fA-F-]{36}"))) { "工程标识无效" }
-        File(directory, "$id.json").readText(Charsets.UTF_8)
+        val text = File(directory, "$id.json").readText(Charsets.UTF_8)
+        JSONObject(text.removePrefix("\uFEFF")).cloudProjectJson() ?: text
     }
 
     /** 在线曲库 upsert（JIHUA §3）：按 name+videoUrl 覆盖或新增；存原始 JSON 以保留 reference 等新字段。 */
@@ -257,7 +284,9 @@ class ArrangementStorage internal constructor(private val directory: File) {
         val parsed = decodeImport(json)
         val project = parsed.arrangement
         val existing = list().firstOrNull {
-            it.arrangement.name == project.name && it.arrangement.videoUrl == project.videoUrl
+            // A Resolve arrangement with a link belongs to an individual cloud download.
+            (it.resolve == null || it.arrangement.videoUrl.isEmpty()) &&
+                it.arrangement.name == project.name && it.arrangement.videoUrl == project.videoUrl
         }
         if (existing != null) {
             AtomicFiles.text(File(directory, "${existing.id}.json"), json)
@@ -269,9 +298,10 @@ class ArrangementStorage internal constructor(private val directory: File) {
         }
     }
 
-    private fun decodeImport(json: String): ArrangementDocument = runCatching { ArrangementDocuments.decode(json) }
-        .getOrElse { error("编排文件无效：${it.message ?: "不支持的格式"}") }
-        .also { require(!LibrarySync.isRetiredDemo(it.arrangement)) { "广州跨年演示已下架" } }
+    private fun decodeImport(json: String, readCloudRecord: Boolean = false): ArrangementDocument =
+        runCatching { ArrangementDocuments.decode(json, readCloudRecord) }
+            .getOrElse { error("编排文件无效：${it.message ?: "不支持的格式"}") }
+            .also { require(!LibrarySync.isRetiredDemo(it.arrangement)) { "广州跨年演示已下架" } }
 
     fun delete(id: String) = synchronized(LOCK) {
         require(id.matches(Regex("[0-9a-fA-F-]{36}"))) { "工程标识无效" }

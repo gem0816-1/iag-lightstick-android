@@ -8,34 +8,54 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.security.MessageDigest
 
-internal data class AppUpdate(val versionCode: Long, val versionName: String, val size: Long, val sha256: String) {
-    val filename get() = "iag-lightstick-$versionCode.apk"
+internal data class AppUpdate(
+    val versionCode: Long,
+    val versionName: String,
+    val size: Long,
+    val sha256: String,
+    val filename: String,
+) {
+    init {
+        require(filename == "iag-lightstick-$versionCode.apk")
+    }
+}
+
+internal sealed interface AppUpdateCheck {
+    data object NoStableRelease : AppUpdateCheck
+    data class Success(val update: AppUpdate?, val announcements: List<String>) : AppUpdateCheck
 }
 
 internal class AppUpdateSource(baseUrl: String, allowLoopbackHttp: Boolean = false) {
     private val base = URI(baseUrl).also { uri ->
         val host = uri.host?.trim('[', ']')
-        require(host != null && uri.path.endsWith("/") && uri.rawQuery == null && uri.rawFragment == null &&
+        require(host != null && uri.rawQuery == null && uri.rawFragment == null &&
             uri.rawUserInfo == null && (uri.scheme == "https" ||
                 (allowLoopbackHttp && uri.scheme == "http" && host in setOf("127.0.0.1", "localhost", "::1"))))
     }
+    private val channel = when (base.rawPath) {
+        "/app/beta/" -> "beta"
+        "/app/stable/" -> "stable"
+        else -> throw IllegalArgumentException("无效的直装更新渠道")
+    }
 
-    fun latest(currentCode: Long): AppUpdate? {
-        val info = get("latest.json") { conn ->
-            checkLength(conn, 4096)
-            val out = ByteArrayOutputStream()
-            conn.inputStream.use { input ->
-                val bytes = ByteArray(1024)
-                while (true) {
-                    val size = input.read(bytes)
-                    if (size < 0) break
-                    require(out.size() + size <= 4096)
-                    out.write(bytes, 0, size)
-                }
+    fun checkForUpdate(currentCode: Long): AppUpdateCheck {
+        val info = try {
+            parse(readJson("latest.json", 4096))
+        } catch (failure: UpdateHttpException) {
+            if (channel == "stable" && failure.status == HttpURLConnection.HTTP_NOT_FOUND) {
+                return AppUpdateCheck.NoStableRelease
             }
-            parse(JSONObject(out.toString("UTF-8")))
+            throw failure
         }
-        return info.takeIf { it.versionCode > currentCode }
+        val catalog = readJson("releases.json", 4 * 1024 * 1024)
+        require(catalog.opt("channel") == channel)
+        val notes = catalog.getJSONArray("announcements")
+        val announcements = List(notes.length()) { index ->
+            val text = notes.getJSONObject(index).get("text")
+            require(text is String && text.isNotBlank())
+            text
+        }
+        return AppUpdateCheck.Success(info.takeIf { it.versionCode > currentCode }, announcements)
     }
 
     fun download(update: AppUpdate, directory: File, verifyApk: (File) -> Unit, progress: (Int) -> Unit): File {
@@ -87,16 +107,30 @@ internal class AppUpdateSource(baseUrl: String, allowLoopbackHttp: Boolean = fal
             connection.connectTimeout = 12_000
             connection.readTimeout = 20_000
             connection.setRequestProperty("Accept-Encoding", "identity")
-            if (connection.responseCode != 200) throw IOException("请求更新失败")
+            val status = connection.responseCode
+            if (status != HttpURLConnection.HTTP_OK) throw UpdateHttpException(status)
             return read(connection)
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun checkLength(connection: HttpURLConnection, limit: Long) {
+    private fun readJson(name: String, limit: Int): JSONObject = get(name) { connection ->
         require(connection.contentLengthLong <= limit)
+        val out = ByteArrayOutputStream()
+        connection.inputStream.use { input ->
+            val bytes = ByteArray(8192)
+            while (true) {
+                val size = input.read(bytes)
+                if (size < 0) break
+                require(out.size() + size <= limit)
+                out.write(bytes, 0, size)
+            }
+        }
+        JSONObject(out.toString("UTF-8"))
     }
+
+    private class UpdateHttpException(val status: Int) : IOException("请求更新失败")
 
     companion object {
         private val version = Regex("[0-9]{1,7}(\\.[0-9]{1,7}){1,3}")
@@ -107,9 +141,10 @@ internal class AppUpdateSource(baseUrl: String, allowLoopbackHttp: Boolean = fal
             val size = (data.get("bytes") as? Number)?.toString()?.toLongOrNull()
             val name = data.get("versionName") as? String
             val hash = data.get("sha256") as? String
+            val filename = data.get("file") as? String
             require(code != null && code in 1..2_100_000_000L && size != null && size in 1..(128L * 1024 * 1024) &&
-                name != null && version.matches(name) && hash != null && digest.matches(hash))
-            return AppUpdate(code, name, size, hash).also { require(data.get("file") == it.filename) }
+                name != null && version.matches(name) && hash != null && digest.matches(hash) && filename != null)
+            return AppUpdate(code, name, size, hash, filename)
         }
     }
 }

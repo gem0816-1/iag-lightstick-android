@@ -25,20 +25,11 @@ class BiliMediaTimelineTest {
     private fun BiliMediaTimeline.read(sample: BiliPlaybackSample? = null) =
         requireNotNull(read(generation, sample))
 
-    private fun BiliMediaTimeline.confirm(sample: BiliPlaybackSample) =
-        assertTrue(confirm(read(sample)))
-
-    @Test fun userConfirmationGatesAllOutputAndKnownZeroIsValid() {
+    @Test fun singleMatchingSessionStartsAutomaticallyAtKnownZero() {
         val timeline = timeline()
         val start = sample(positionMs = 0L)
-        val waiting = timeline.read(start)
-        assertEquals(BiliFollowStatus.CONFIRM_VIDEO, waiting.status)
-        assertEquals(3_000L, waiting.positionMs)
-        assertFalse(waiting.emitFrame)
-        assertTrue(waiting.canConfirm)
-
-        timeline.confirm(start)
         val playing = timeline.read(start)
+        assertEquals(BiliFollowStatus.PLAYING, playing.status)
         assertEquals(0L, playing.positionMs)
         assertTrue(playing.emitFrame)
         assertTrue(playing.forceOutput)
@@ -50,15 +41,27 @@ class BiliMediaTimelineTest {
             now = 10_000L
             val timeline = timeline()
             val playing = sample(speed = speed)
-            timeline.confirm(playing)
+            timeline.read(playing)
             now += 1_000
             assertEquals(result, timeline.read(playing).positionMs)
         }
     }
 
+    @Test fun aRawCallbackCanReplaceTheNewerTimestampOfAProjectedQuery() {
+        val timeline = timeline()
+        val projected = sample(positionMs = 2_000L).copy(projected = true)
+        assertEquals(2_000L, timeline.read(projected).positionMs)
+        now += 100
+        val raw = sample(positionMs = 1_800L, stampMs = now - 300)
+        val playing = timeline.read(raw)
+        assertEquals(BiliFollowStatus.PLAYING, playing.status)
+        assertEquals(2_100L, playing.positionMs)
+        assertTrue(playing.emitFrame)
+        assertEquals(BiliFollowStatus.NO_POSITION, timeline.read(raw.copy(updatedAtMs = now - 301)).status)
+    }
+
     @Test fun pauseSeekAndOffsetNeverEmitUntilPlaybackResumes() {
         val timeline = timeline()
-        timeline.confirm(sample())
         assertTrue(timeline.read(sample()).emitFrame)
         now += 600
         val paused = sample(BiliPlaybackKind.PAUSED, positionMs = 1_500L, speed = 0f)
@@ -82,7 +85,6 @@ class BiliMediaTimelineTest {
     @Test fun seeksAndSpeedChangesResetOutputPhase() {
         val timeline = timeline()
         val first = sample()
-        timeline.confirm(first)
         timeline.read(first)
         now += 1_000
         assertEquals(2_000L, timeline.read(first).positionMs)
@@ -102,7 +104,6 @@ class BiliMediaTimelineTest {
     @Test fun unknownAndMalformedAnchorsFreezeWithoutInventingZero() {
         val timeline = timeline()
         val playing = sample(positionMs = 10_000L)
-        timeline.confirm(playing)
         assertEquals(10_000L, timeline.read(playing).positionMs)
         val bad = listOf(
             null, sample(BiliPlaybackKind.UNKNOWN), sample(positionMs = -1),
@@ -115,7 +116,6 @@ class BiliMediaTimelineTest {
             assertEquals(BiliFollowStatus.NO_POSITION, waiting.status)
             assertEquals(10_000L, waiting.positionMs)
             assertFalse(waiting.emitFrame)
-            assertFalse(waiting.canConfirm)
         }
         val future = bad.last()
         now += 100
@@ -127,7 +127,6 @@ class BiliMediaTimelineTest {
     @Test fun bufferingAndStopHoldTheLastPosition() {
         val timeline = timeline()
         val playing = sample()
-        timeline.confirm(playing)
         timeline.read(playing)
         now += 500
         assertEquals(1_500L, timeline.read(playing).positionMs)
@@ -145,7 +144,6 @@ class BiliMediaTimelineTest {
     @Test fun endAndOverflowClampAndAtMostOneTerminalFrameIsEmitted() {
         val timeline = timeline(durationMs = 5_000L)
         val playing = sample()
-        timeline.confirm(playing)
         timeline.read(playing)
         now = Long.MAX_VALUE
         val enormous = sample(positionMs = Long.MAX_VALUE, stampMs = now - 100, speed = Float.MAX_VALUE)
@@ -162,22 +160,19 @@ class BiliMediaTimelineTest {
         assertTrue(rewound.emitFrame)
     }
 
-    @Test fun tokenReplacementAndMetadataChangesInvalidateOldCallbacksAndConfirmation() {
+    @Test fun replacementSessionsStartAutomaticallyAndOldCallbacksAreRejected() {
         val timeline = timeline()
         val first = sample()
         val original = timeline.read(first)
-        timeline.confirm(first)
-        timeline.read(first)
         timeline.select(source.copy(session = 2L))
         assertNull(timeline.read(original.generation, first))
-        assertFalse(timeline.confirm(original))
         val newSession = timeline.read(first)
-        assertEquals(BiliFollowStatus.CONFIRM_VIDEO, newSession.status)
-        assertFalse(newSession.emitFrame)
+        assertEquals(BiliFollowStatus.PLAYING, newSession.status)
+        assertTrue(newSession.forceOutput)
 
         timeline.select(source.copy(session = 2L, mediaId = "media-2"))
-        assertFalse(timeline.confirm(newSession))
-        assertEquals(BiliFollowStatus.CONFIRM_VIDEO, timeline.read(first).status)
+        assertNull(timeline.read(newSession.generation, first))
+        assertTrue(timeline.read(first).forceOutput)
     }
 
     @Test fun sessionLossMultipleSessionsRevocationAndStopRemoveOwnership() {
@@ -188,35 +183,41 @@ class BiliMediaTimelineTest {
             BiliFollowStatus.ACCESS_REVOKED, BiliFollowStatus.WAITING_FOR_LISTENER,
         ).forEach { reason ->
             timeline.select(source)
-            timeline.confirm(first)
             timeline.read(first)
             val previousGeneration = timeline.generation
             timeline.block(reason)
             assertNull(timeline.read(previousGeneration, first))
             val blocked = timeline.read(first)
             assertEquals(reason, blocked.status)
-            assertFalse(blocked.confirmed)
             assertFalse(blocked.emitFrame)
             assertEquals(1_000L, blocked.positionMs)
         }
     }
 
-    @Test fun conflictsAndManualReconfirmationFailClosed() {
+    @Test fun conflictsFreezeWhileUnidentifiedSingleSessionsCanFollow() {
         val timeline = timeline()
         val playing = sample()
-        timeline.confirm(playing)
         timeline.read(playing)
-        timeline.invalidate()
-        assertEquals(BiliFollowStatus.CONFIRM_VIDEO, timeline.read(playing).status)
         timeline.select(source.copy(videoFromUri = video.copy(page = 3)))
         val conflict = timeline.read(playing)
         assertEquals(BiliFollowStatus.VIDEO_MISMATCH, conflict.status)
-        assertFalse(timeline.confirm(conflict))
         assertFalse(conflict.emitFrame)
         timeline.select(source.copy(videoFromId = BiliVideoRef("BV2xx411c7mD", null)))
         assertEquals(BiliFollowStatus.VIDEO_MISMATCH, timeline.read(playing).status)
         timeline.select(source.copy(mediaId = null, videoFromId = null))
-        assertEquals(BiliFollowStatus.CONFIRM_VIDEO, timeline.read(playing).status)
+        assertTrue(timeline.read(playing).forceOutput)
+    }
+
+    @Test fun resumedSessionKeepsTheOffsetAfterAListenerDisconnection() {
+        val timeline = BiliMediaTimeline(60_000L, 0L, video, 500L) { now }
+        timeline.select(source)
+        assertEquals(1_500L, timeline.read(sample()).positionMs)
+        timeline.block(BiliFollowStatus.WAITING_FOR_LISTENER)
+        assertFalse(timeline.read().emitFrame)
+        timeline.select(source.copy(session = 2))
+        val resumed = timeline.read(sample(positionMs = 7_000L))
+        assertEquals(7_500L, resumed.positionMs)
+        assertTrue(resumed.forceOutput)
     }
 
     @Test fun exactBvidAndExplicitPageAreTheOnlyComparableVideoFields() {

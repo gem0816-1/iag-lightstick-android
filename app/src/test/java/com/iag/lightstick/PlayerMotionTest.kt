@@ -11,12 +11,13 @@ class PlayerMotionTest {
         assertEquals(122.88784f, PlayerMotion.navigationExit(0.35f, 123f), 0.001f)
         assertEquals(0f, PlayerMotion.navigationExit(Float.NaN, 123f), 0f)
     }
-    @Test fun miniChromeAndSharedArtworkUseDifferentReferenceTimings() {
-        assertEquals(1f, PlayerMotion.miniAlpha(0.35f), 0f)
-        assertEquals(0.5f, PlayerMotion.miniAlpha(0.475f), 0.001f)
-        assertEquals(0f, PlayerMotion.miniAlpha(0.6f), 0f)
+    @Test fun miniChromeFadesBeforeTheFullControlsAppear() {
+        assertEquals(1f, PlayerMotion.miniAlpha(0f), 0f)
+        assertEquals(0.5f, PlayerMotion.miniAlpha(0.08f), 0.001f)
+        assertEquals(0f, PlayerMotion.miniAlpha(0.16f), 0f)
         assertEquals(0f, PlayerMotion.controlsAlpha(0f), 0f)
-        assertEquals(0.6534264f, PlayerMotion.controlsAlpha(0.5f), 0.001f)
+        assertEquals(0f, PlayerMotion.controlsAlpha(0.8f), 0f)
+        assertEquals(0.5f, PlayerMotion.controlsAlpha(0.93f), 0.001f)
         assertEquals(1f, PlayerMotion.controlsAlpha(1f), 0f)
         assertEquals(0f, PlayerMotion.controlsAlpha(Float.NaN), 0f)
     }
@@ -54,14 +55,13 @@ class PlayerMotionTest {
     @Test fun springOvershootNeverExposesOutsideBounds() {
         assertEquals(frame(0f), frame(-0.2f)); assertEquals(frame(1f), frame(1.2f))
         assertEquals(frame(1f), frame(Float.NaN))
-        assertEquals(1f, PlayerMotion.contentAlpha(Float.NaN), 0f)
     }
     @Test fun reversingAtAnyIntermediateProgressKeepsOneGeometry() {
         (0..100).forEach {
             val f = frame(it / 100f)
             assertTrue(f.x in 0f..16f && f.y in 0f..750f)
             assertTrue(f.scaleX in 0.92f..1f && f.scaleY > 0f && f.scaleY <= 1f)
-            assertTrue(PlayerMotion.contentAlpha(it / 100f) in 0f..1f)
+            assertTrue(PlayerMotion.controlsAlpha(it / 100f) in 0f..1f)
         }
     }
     @Test fun missingMiniUsesFiniteSlideFallback() {
@@ -71,6 +71,7 @@ class PlayerMotionTest {
     @Test fun dismissRequiresDownwardTravelOrDeliberateFling() {
         assertFalse(PlayerMotion.shouldDismiss(0f, 3000f, 2f))
         assertFalse(PlayerMotion.shouldDismiss(100f, -3000f, 2f))
+        assertFalse(PlayerMotion.shouldDismiss(290f, -3000f, 2f))
         assertTrue(PlayerMotion.shouldDismiss(193f, 0f, 2f))
         assertTrue(PlayerMotion.shouldDismiss(8f, 1801f, 2f))
     }

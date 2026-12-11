@@ -1,5 +1,6 @@
 package com.iag.lightstick
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -9,6 +10,8 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketException
+import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 
@@ -187,66 +190,153 @@ class StickBackendTest {
         }.use { fixture ->
             val client = StickBackendClient(fixture.base, null, allowLoopbackHttp = true)
             assertEquals(listOf(CloudArrangement(id, "公开工程", 1700000000000L)), client.cloudArrangements())
-            assertEquals("公开工程", JSONObject(client.downloadCloudArrangement(id)).getString("timeline_name"))
+            val download = client.downloadCloudArrangement(id)
+            assertEquals("公开工程", JSONObject(download.projectJson).getString("timeline_name"))
+            assertNull(download.videoUrl)
             assertEquals(listOf("/cloud/arrangements", "/cloud/arrangements/download?id=$id"), requests.toList())
         }
     }
 
-    @Test fun updaterRequiresNewVersionMatchingLengthDigestAndVerification() {
-        val apk = "apk fixture"
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(apk.toByteArray())
-            .joinToString("") { "%02x".format(it.toInt() and 255) }
-        val update = AppUpdate(42, "0.9.32", apk.length.toLong(), digest)
-        val manifest = """{"versionCode":42,"versionName":"0.9.32","bytes":${apk.length},"sha256":"$digest","file":"${update.filename}"}"""
-        Fixture { request ->
-            assertEquals("identity", request.headers["accept-encoding"])
-            when (request.target) {
-                "/app/latest.json" -> Response(body = manifest)
-                "/app/${update.filename}" -> Response(body = apk)
-                else -> error("Unexpected update route")
-            }
-        }.use { fixture ->
-            val source = AppUpdateSource(fixture.base + "/app/", allowLoopbackHttp = true)
-            assertNull(source.latest(42))
-            assertNull(source.latest(43))
-            assertEquals(update, source.latest(41))
-            val dir = java.nio.file.Files.createTempDirectory("iag-update-test").toFile()
-            try {
-                var checked = false
-                val file = source.download(update, dir, {
-                    assertEquals(apk, it.readText())
-                    checked = true
-                }) {}
-                assertTrue(checked)
-                assertEquals(apk, file.readText())
-                for (invalid in listOf(update.copy(size = update.size + 1), update.copy(sha256 = "0".repeat(64)))) {
-                    assertThrows(IllegalArgumentException::class.java) {
-                        source.download(invalid, dir, { error("Must validate bytes before the APK") }) {}
-                    }
-                }
-                assertThrows(IllegalStateException::class.java) {
-                    source.download(update, dir, { error("Signature verification failed") }) {}
-                }
-                assertEquals(listOf("update.apk"), dir.list()?.toList())
-                assertEquals(apk, file.readText())
-            } finally {
-                dir.deleteRecursively()
+    @Test fun publicDownloadReadsOnlyValidHttpsVideoMetadata() {
+        val id = "22345678-1234-5678-1234-567812345678"
+        val prefix = "HTTPS://video.example.test/"
+        val longest = prefix + "🎬".repeat(2048 - prefix.length)
+        for (value in listOf(longest, longest + "x", "", "http://video.example.test", "https:///video",
+            "https://user:password@video.example.test", "https://@video.example.test", 123)) {
+            Fixture { request ->
+                assertEquals("/cloud/arrangements/download?id=$id", request.target)
+                ok(JSONObject().put("project", JSONObject()).put("video_url", value))
+            }.use { fixture ->
+                val client = StickBackendClient(fixture.base, null, allowLoopbackHttp = true)
+                if (value == longest) assertEquals(longest, client.downloadCloudArrangement(id).videoUrl)
+                else assertThrows(StickBackendException::class.java) { client.downloadCloudArrangement(id) }
             }
         }
     }
 
+    @Test fun updaterUsesOnlyTheSelectedChannelAndVerifiesTheApk() {
+        for (channel in listOf("beta", "stable")) {
+            val apk = "$channel apk fixture"
+            val update = updateFor(apk)
+            val announcements = listOf("$channel 更新公告", "第二条公告\n详情")
+            Fixture { request ->
+                assertEquals("GET", request.method)
+                assertEquals("identity", request.headers["accept-encoding"])
+                when (request.target) {
+                    "/app/$channel/latest.json" -> Response(body = manifest(update).toString())
+                    "/app/$channel/releases.json" -> Response(body = catalog(channel, update, announcements))
+                    "/app/$channel/${update.filename}" -> Response(body = apk)
+                    else -> error("Unexpected update route: ${request.target}")
+                }
+            }.use { fixture ->
+                val source = fixture.updateSource(channel)
+                assertEquals(AppUpdateCheck.Success(null, announcements), source.checkForUpdate(42))
+                assertEquals(AppUpdateCheck.Success(null, announcements), source.checkForUpdate(43))
+                val result = source.checkForUpdate(41) as AppUpdateCheck.Success
+                assertEquals(AppUpdateCheck.Success(update, announcements), result)
+                val next = requireNotNull(result.update)
+                val dir = Files.createTempDirectory("iag-update-test").toFile()
+                try {
+                    var checked = false
+                    val file = source.download(next, dir, {
+                        assertEquals(apk, it.readText())
+                        checked = true
+                    }) {}
+                    assertTrue(checked)
+                    assertEquals(apk, file.readText())
+                    for (invalid in listOf(next.copy(size = next.size + 1), next.copy(sha256 = "0".repeat(64)))) {
+                        assertThrows(IllegalArgumentException::class.java) {
+                            source.download(invalid, dir, { error("Must validate bytes before the APK") }) {}
+                        }
+                    }
+                    assertThrows(IllegalStateException::class.java) {
+                        source.download(next, dir, { error("Signature verification failed") }) {}
+                    }
+                    assertEquals(listOf("update.apk"), dir.list()?.toList())
+                    assertEquals(apk, file.readText())
+                } finally {
+                    dir.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    @Test fun updaterStopsAtAnEmptyStableManifest() {
+        val requests = CopyOnWriteArrayList<String>()
+        Fixture { request ->
+            requests += request.target
+            Response(404, "")
+        }.use { fixture ->
+            assertEquals(AppUpdateCheck.NoStableRelease, fixture.updateSource("stable").checkForUpdate(41))
+            assertThrows(IOException::class.java) { fixture.updateSource("beta").checkForUpdate(41) }
+            assertEquals(listOf("/app/stable/latest.json", "/app/beta/latest.json"), requests.toList())
+        }
+    }
+
+    @Test fun updaterReportsServiceFailureAndConnectionLossAsFailedChecks() {
+        val source = Fixture { request ->
+            assertEquals("/app/stable/latest.json", request.target)
+            Response(503, "Unavailable")
+        }.use { fixture ->
+            fixture.updateSource("stable").also { updater ->
+                assertThrows(IOException::class.java) { updater.checkForUpdate(41) }
+            }
+        }
+        assertThrows(IOException::class.java) { source.checkForUpdate(41) }
+    }
+
+    @Test fun updaterRejectsUnavailableOrWrongChannelAnnouncements() {
+        val update = updateFor("apk fixture")
+        Fixture { request ->
+            when (request.target) {
+                "/app/stable/latest.json", "/app/beta/latest.json" -> Response(body = manifest(update).toString())
+                "/app/stable/releases.json" -> Response(404, "")
+                "/app/beta/releases.json" -> Response(body = catalog("stable", update, listOf("正式版公告")))
+                else -> error("Unexpected update route: ${request.target}")
+            }
+        }.use { fixture ->
+            assertThrows(IOException::class.java) { fixture.updateSource("stable").checkForUpdate(41) }
+            assertThrows(IllegalArgumentException::class.java) { fixture.updateSource("beta").checkForUpdate(41) }
+        }
+    }
+
     @Test fun updaterRejectsRedirectsAndManifestPaths() {
-        val manifest = """{"versionCode":42,"versionName":"0.9.32","bytes":32,"sha256":"${"0".repeat(64)}","file":"../other.apk"}"""
-        Fixture { Response(body = manifest) }.use { fixture ->
-            val source = AppUpdateSource(fixture.base + "/app/", allowLoopbackHttp = true)
-            assertThrows(IllegalArgumentException::class.java) { source.latest(41) }
+        val update = updateFor("apk fixture")
+        for (path in listOf("../stable/${update.filename}", "/app/stable/${update.filename}")) {
+            Fixture { request ->
+                assertEquals("/app/beta/latest.json", request.target)
+                Response(body = manifest(update).put("file", path).toString())
+            }.use { fixture ->
+                assertThrows(IllegalArgumentException::class.java) { fixture.updateSource("beta").checkForUpdate(41) }
+            }
         }
         Fixture { request ->
-            assertEquals("/app/latest.json", request.target)
-            Response(302, "", mapOf("Location" to "/would-follow"))
+            assertEquals("/app/beta/latest.json", request.target)
+            Response(302, "", mapOf("Location" to "/app/stable/latest.json"))
         }.use { fixture ->
-            val source = AppUpdateSource(fixture.base + "/app/", allowLoopbackHttp = true)
-            assertThrows(IOException::class.java) { source.latest(41) }
+            assertThrows(IOException::class.java) { fixture.updateSource("beta").checkForUpdate(41) }
+        }
+    }
+
+    @Test fun updaterDiscardsFailedOrRedirectedDownloads() {
+        val update = updateFor("apk fixture")
+        val failures = listOf(Response(503, "Unavailable"),
+            Response(307, "", mapOf("Location" to "/app/stable/${update.filename}")))
+        val dir = Files.createTempDirectory("iag-update-failure-test").toFile()
+        try {
+            for (failure in failures) {
+                Fixture { request ->
+                    assertEquals("/app/beta/${update.filename}", request.target)
+                    failure
+                }.use { fixture ->
+                    assertThrows(IOException::class.java) {
+                        fixture.updateSource("beta").download(update, dir, { error("Unexpected APK verification") }) {}
+                    }
+                    assertTrue(dir.list().orEmpty().isEmpty())
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
@@ -304,6 +394,27 @@ class StickBackendTest {
     private data class Response(val status: Int = 200, val body: String, val headers: Map<String, String> = emptyMap(), val omitLength: Boolean = false)
     private fun ok(data: JSONObject) = Response(body = JSONObject().put("code", 200).put("data", data).toString())
 
+    private fun updateFor(apk: String): AppUpdate {
+        val bytes = apk.toByteArray(Charsets.UTF_8)
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        return AppUpdate(42, "0.9.32", bytes.size.toLong(), hash, "iag-lightstick-42.apk")
+    }
+
+    private fun manifest(update: AppUpdate) = JSONObject()
+        .put("versionCode", update.versionCode)
+        .put("versionName", update.versionName)
+        .put("bytes", update.size)
+        .put("sha256", update.sha256)
+        .put("file", update.filename)
+
+    private fun catalog(channel: String, update: AppUpdate, announcements: List<String>) = JSONObject()
+        .put("channel", channel)
+        .put("latest", manifest(update))
+        .put("versions", JSONArray().put(manifest(update).put("downloadPath", "/app/$channel/${update.filename}")))
+        .put("announcements", JSONArray(announcements.map { JSONObject().put("text", it) }))
+        .toString()
+
     /** Actual local TCP HTTP requests; no Android, original service, or external network is used. */
     private inner class Fixture(private val reply: (Request) -> Response) : Closeable {
         private val socket = ServerSocket(0, 20, InetAddress.getByName("127.0.0.1"))
@@ -351,6 +462,7 @@ class StickBackendTest {
 
         val base get() = "http://127.0.0.1:${socket.localPort}"
         fun client(token: String = "") = StickBackendClient(base, user, token, allowLoopbackHttp = true)
+        fun updateSource(channel: String) = AppUpdateSource("$base/app/$channel/", allowLoopbackHttp = true)
         override fun close() {
             running = false
             socket.close()

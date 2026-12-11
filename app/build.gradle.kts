@@ -13,12 +13,14 @@ android {
         applicationId = "com.iag.lightstick"
         minSdk = 26
         targetSdk = 36
-        versionCode = 49
-        versionName = "0.9.39"
+        versionCode = 52
+        versionName = "0.10.0"
         val publicOrigin = "https://iag-lightstick-download.pages.dev"
+        val updateChannel = providers.gradleProperty("iagUpdateChannel").getOrElse("beta")
+        require(updateChannel in listOf("beta", "stable")) { "iagUpdateChannel must be beta or stable" }
         buildConfigField("String", "LIGHTAPP_BASE_URL", "\"$publicOrigin/\"")
         buildConfigField("String", "IAG_CLOUD_BASE_URL", "\"$publicOrigin/\"")
-        buildConfigField("String", "IAG_UPDATE_BASE_URL", "\"$publicOrigin/app/\"")
+        buildConfigField("String", "IAG_UPDATE_BASE_URL", "\"$publicOrigin/app/$updateChannel/\"")
         buildConfigField("boolean", "DIRECT_APP_UPDATES", "false")
     }
 

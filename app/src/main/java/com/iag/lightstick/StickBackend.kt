@@ -17,6 +17,8 @@ class StickBackendException(val httpStatus: Int?, val code: Int?, message: Strin
 
 internal data class CloudArrangement(val id: String, val name: String, val createdAtMs: Long)
 
+internal data class CloudArrangementDownload(val projectJson: String, val videoUrl: String?)
+
 /** Blocking IO client for the owner's service. Call from Dispatchers.IO, never the UI thread. */
 class StickBackendClient(
     baseUrl: String,
@@ -112,14 +114,16 @@ class StickBackendClient(
         }
     }
 
-    internal fun downloadCloudArrangement(id: String): String {
+    internal fun downloadCloudArrangement(id: String): CloudArrangementDownload {
         require(CLOUD_PROJECT_ID.matches(id)) { "云端工程标识无效" }
         val data = request("GET", if (openId == null) "/cloud/arrangements/download" else "/api/arrangements/download",
-            query = mapOf("id" to id), authenticated = openId != null, responseLimit = InputLimits.PROJECT_BYTES + 4096)
+            query = mapOf("id" to id), authenticated = openId != null,
+            responseLimit = InputLimits.PROJECT_BYTES + 4096 + 4 * MAX_CLOUD_VIDEO_URL_CHARS)
         return responseValue {
             val project = data.getJSONObject("project").toString()
             check(project.toByteArray(Charsets.UTF_8).size <= InputLimits.PROJECT_BYTES)
-            project
+            val videoUrl = if (data.isNull("video_url")) null else requireCloudVideoUrl(data.get("video_url") as String)
+            CloudArrangementDownload(project, videoUrl)
         }
     }
 

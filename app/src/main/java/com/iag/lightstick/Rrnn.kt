@@ -132,7 +132,10 @@ class RrnnPayload(
 
 /** RRNN → 展示用 LightingArrangement（时间轴画布/列表副标题复用现有 UI，播放走 StageCompile）。 */
 fun RrnnPayload.toDisplayArrangement(): LightingArrangement {
-    val events = fxs.mapIndexed { index, cue ->
+    val events = fxs.mapIndexedNotNull { index, cue ->
+        val startMs = rrnnMillis(cue.start)
+        val endMs = rrnnMillis(cue.start + cue.dur)
+        if (endMs <= startMs) return@mapIndexedNotNull null
         val color = cue.color ?: cue.colorEnd ?: "#000000"
         val effect = when (cue.type) {
             "off" -> ArrangementEffect.OFF
@@ -145,8 +148,8 @@ fun RrnnPayload.toDisplayArrangement(): LightingArrangement {
         ArrangementEvent(
             id = "rrnn_$index",
             trackId = "rrnn",
-            startMs = (cue.start * 1000).toLong(),
-            durationMs = (cue.dur * 1000).toLong().coerceAtLeast(40),
+            startMs = startMs,
+            durationMs = endMs - startMs,
             color = color,
             effect = effect,
             periodMs = 500,
@@ -158,11 +161,17 @@ fun RrnnPayload.toDisplayArrangement(): LightingArrangement {
         version = 1,
         name = title,
         videoUrl = videoUrl,
-        durationMs = (durationSec * 1000).toLong().coerceAtLeast(1000),
+        durationMs = rrnnMillis(durationSec).coerceAtLeast(1000),
         bpm = 120.0,
         snapMs = 500,
         snapToBeat = false,
         tracks = listOf(ArrangementTrack("rrnn", title, 1, true)),
         events = events,
     )
+}
+
+private fun rrnnMillis(seconds: Double): Long {
+    val millis = (seconds * 1_000.0).toLong()
+    // The first millisecond on or after the cue boundary, matching StageCompile's seconds comparison.
+    return if (millis < Long.MAX_VALUE && millis / 1_000.0 < seconds) millis + 1 else millis
 }

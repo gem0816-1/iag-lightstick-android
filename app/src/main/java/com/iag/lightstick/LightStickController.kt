@@ -37,7 +37,6 @@ class LightStickController(context: Context, private val log: (String) -> Unit,
     private val adapter = (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     private val discovered = StickDiscoveryCatalog()
     private val reconnectBudget = StickReconnectBudget()
-    private val completions = ArrayDeque<() -> Unit>()
     private var gatt: BluetoothGatt? = null
     private var controlChar: BluetoothGattCharacteristic? = null
     private var scanTimeout: Runnable? = null
@@ -58,6 +57,7 @@ class LightStickController(context: Context, private val log: (String) -> Unit,
         private set
     var connectedCandidate: StickCandidate? = null
         private set
+    internal val reconnecting get() = reconnectTask != null || state == State.CONNECTING
     private val writes = StickWriteQueue(::writeGatt, { failure -> failConnection(failure) })
     private fun onMain(action: () -> Unit) { if (Looper.myLooper() == handler.looper) action() else handler.post(action) }
     private fun publishState(value: State) {
@@ -67,12 +67,17 @@ class LightStickController(context: Context, private val log: (String) -> Unit,
         handler.post { if (!closed) onStateChanged(value, name) }
         log("设备状态：$value")
     }
-    private fun permitted() = Build.VERSION.SDK_INT < 31 || ContextCompat.checkSelfPermission(
-        appContext, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+    private fun hasPermission(permission: String) =
+        ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun permitted() = Build.VERSION.SDK_INT < 31 || hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
 
     @SuppressLint("MissingPermission")
     fun startScan() = onMain {
-        if (closed || !permitted()) { log("请先授予蓝牙权限"); return@onMain }
+        if (closed) return@onMain
+        val scanPermission = if (Build.VERSION.SDK_INT >= 31) Manifest.permission.BLUETOOTH_SCAN
+            else Manifest.permission.ACCESS_FINE_LOCATION
+        if (!permitted() || !hasPermission(scanPermission)) { log("缺少荧光棒搜索权限"); return@onMain }
         val bt = adapter
         if (bt == null || !runCatching { bt.isEnabled }.getOrDefault(false)) {
             log("蓝牙不可用或未开启"); publishState(State.DISCONNECTED); return@onMain
@@ -199,9 +204,7 @@ class LightStickController(context: Context, private val log: (String) -> Unit,
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) = onMain {
             if (g !== gatt || characteristic.uuid != CHAR_UUID || !writes.awaitingSuccess) return@onMain
             writeTimeout?.let(handler::removeCallbacks); writeTimeout = null
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                val completion = completions.removeFirstOrNull(); completion?.invoke(); writes.complete(true)
-            } else writes.complete(false)
+            writes.complete(status == BluetoothGatt.GATT_SUCCESS)
         }
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
             received(g, characteristic, value.copyOf())
@@ -217,14 +220,14 @@ class LightStickController(context: Context, private val log: (String) -> Unit,
             log("RX ${StickProtocol.hex(bytes)}"); onFrame("rx", bytes.copyOf())
         }
     }
-    private fun enqueue(frame: ByteArray, complete: () -> Unit = {}) = onMain {
+    private fun enqueue(frame: ByteArray, complete: (() -> Unit)? = null) = onMain {
         shutdownGeneration++
         queueFrame(frame, complete)
     }
-    private fun queueFrame(frame: ByteArray, complete: () -> Unit = {}) {
+    private fun queueFrame(frame: ByteArray, complete: (() -> Unit)? = null) {
         require(StickProtocol.validateFrame(frame)) { "协议帧校验失败" }
         if (closed || state != State.CONNECTED || !writes.ready) return
-        completions.addLast(complete); writes.offer(frame)
+        writes.offer(frame, complete)
     }
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
@@ -265,6 +268,13 @@ class LightStickController(context: Context, private val log: (String) -> Unit,
     internal fun setColorHex(hex: String) = setColor(hex)
     internal fun sendColorFrame(red: Int, green: Int, blue: Int) = setColor(red, green, blue)
     internal fun sendRawFrame(frame: ByteArray) = enqueue(frame)
+    internal fun sendTimelineFrame(frame: ByteArray) = onMain {
+        if (!closed && state == State.CONNECTED && writes.ready) {
+            shutdownGeneration++
+            writes.offerLatestTimeline(frame)
+        }
+    }
+    internal fun cancelTimelineFrames() = onMain { writes.cancelTimeline() }
     internal fun setHardwareEffect(command: Int, hex: String, frequency: Int) {
         legacyUpdatesEnabled = false
         when (command) { 3 -> setFlash(hex, frequency); 4 -> setBreathe(hex, frequency); else -> error("未知灯效命令") }
@@ -287,7 +297,7 @@ class LightStickController(context: Context, private val log: (String) -> Unit,
         shutdownGeneration++
         connectTimeout?.let(handler::removeCallbacks); connectTimeout = null
         writeTimeout?.let(handler::removeCallbacks); writeTimeout = null
-        writes.closeSession(); completions.clear(); legacyUpdatesEnabled = false; controlChar = null
+        writes.closeSession(); legacyUpdatesEnabled = false; controlChar = null
         servicesStarted = false; subscriptionStarted = false
         val old = gatt; gatt = null
         if (old != null) { runCatching { old.disconnect() }; runCatching { old.close() } }

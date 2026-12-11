@@ -20,9 +20,60 @@ class ResolveDocumentsTest {
         assertNull(first.rrnn)
         assertEquals(original, store.rawJson(first.id))
         val loaded = store.list().single()
+        assertFalse(launchArrangementVideo(loaded.arrangement.videoUrl) { fail("Standalone cue has no video") })
         assertEquals(108000L, loaded.resolve!!.startFrame)
         assertEquals(30L, loaded.resolve.numerator)
         assertEquals(ResolveLightState("breathing", "#AA55FF", 5), loaded.resolve.sample(5000).state)
+    }
+
+    @Test fun linkedCloudProjectReloadsOpensVideoAndSharesStrictCueJson() {
+        val directory = folder.newFolder("projects")
+        val id = UUID.randomUUID().toString()
+        val original = raw()
+        val url = "https://video.example.test/show?p=2&label=%40#t=30"
+        val store = ArrangementStorage(directory)
+        val downloaded = store.saveCloudDownload(id, CloudArrangementDownload(original, url))
+        val reopened = ArrangementStorage(directory)
+        val loaded = reopened.list().single()
+        assertEquals(id, loaded.id)
+        assertEquals(url, downloaded.arrangement.videoUrl)
+        assertEquals(url, loaded.arrangement.videoUrl)
+        val launched = mutableListOf<String>()
+        assertTrue(launchArrangementVideo(loaded.arrangement.videoUrl) { launched.add(it) })
+        assertEquals(listOf(url), launched)
+        assertEquals(downloaded.resolve?.cues, loaded.resolve?.cues)
+        val exported = ArrangementShareFiles.prepare(folder.newFolder("shared"), loaded, reopened.rawJson(id))
+        assertTrue(exported.name.endsWith(".iagcue.json"))
+        assertEquals(original, exported.readText())
+        assertThrows(IllegalStateException::class.java) {
+            reopened.importJson(JSONObject(original).put("video_url", url).toString())
+        }
+
+        val revision = JSONObject(original).put("timeline_name", "replacement").toString()
+        val replacementUrl = "https://video.example.test/replacement"
+        assertThrows(IllegalStateException::class.java) {
+            reopened.saveCloudDownload(id, CloudArrangementDownload("{broken", replacementUrl))
+        }
+        assertEquals(url, ArrangementStorage(directory).list().single().arrangement.videoUrl)
+        assertEquals(original, reopened.rawJson(id))
+        reopened.saveCloudDownload(id, CloudArrangementDownload(revision, replacementUrl))
+        val updated = ArrangementStorage(directory).list().single()
+        assertEquals("replacement", updated.arrangement.name)
+        assertEquals(replacementUrl, updated.arrangement.videoUrl)
+        assertEquals(revision, reopened.rawJson(id))
+        reopened.delete(id)
+        assertTrue(reopened.list().isEmpty())
+    }
+
+    @Test fun onlineLibrarySyncCannotOverwriteALinkedCloudProject() {
+        val store = ArrangementStorage(folder.root)
+        val id = UUID.randomUUID().toString()
+        val url = "https://video.example.test/show"
+        val downloaded = store.saveCloudDownload(id, CloudArrangementDownload(raw(), url))
+        val libraryEntry = store.upsertRaw(downloaded.arrangement.toJson())
+        assertNotEquals(id, libraryEntry.id)
+        assertNotNull(store.list().single { it.id == id }.resolve)
+        assertEquals(raw(), store.rawJson(id))
     }
 
     @Test fun newImportsAreCopiesAndInvalidImportsLeaveExistingFilesAlone() {

@@ -20,6 +20,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -81,7 +84,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -92,14 +94,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -146,7 +145,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.MotionDurationScale
-import androidx.compose.ui.graphics.compositeOver
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -313,10 +311,6 @@ internal object AmControlMotion {
             visibilityThreshold = 0.001f)
     }
 
-    fun iconInk(tint: Color, colors: AmColors, glass: Boolean): Color {
-        val face = if (glass) tint.copy(alpha = 0.75f).compositeOver(colors.background) else tint
-        return if (face.luminance() > 0.179f) Color.Black else Color.White
-    }
 }
 
 @Composable
@@ -396,16 +390,22 @@ private fun AmPillButton(
     }
 }
 
-/** 播放大钮：当前灯色玻璃圆钮（灯灭回落中性玻璃），图标按亮度自适应黑白。 */
 @Composable
-private fun AmMainButton(backdrop: Backdrop, playing: Boolean, ledColor: Color, modifier: Modifier = Modifier,
-    onClick: () -> Unit, description: String = if (playing) "暂停" else "播放", controlTouch: Boolean = false) {
-    AmGlassButton(backdrop, onClick, modifier, shape = CircleShape, tint = ledColor,
-        description = description, controlTouch = controlTouch) {
-        val iconColor = if (controlTouch) AmControlMotion.iconInk(ledColor, LocalAmColors.current, LocalGlassSettings.current.enabled)
-            else if (ledColor.copy(alpha = 1f).luminance() > 0.4f) Color.Black else Color.White
-        AmIcon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, Modifier.size(32.dp), tint = iconColor)
+private fun AmMainButton(playing: Boolean, modifier: Modifier = Modifier,
+    onClick: () -> Unit, description: String = if (playing) "暂停" else "播放") {
+    Box(
+        modifier.clip(CircleShape).background(AmFill)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        AmPlaybackGlyph(playing, Modifier.size(32.dp))
     }
+}
+
+@Composable
+internal fun AmPlaybackGlyph(playing: Boolean, modifier: Modifier = Modifier) {
+    AmIcon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, modifier, tint = AmInk)
 }
 
 @Composable
@@ -416,20 +416,6 @@ private fun AmRoundButton(backdrop: Backdrop, selected: Boolean, modifier: Modif
             "OndemandVideo" -> "打开关联视频"; "FastForward" -> "前进15秒"; "FastRewind" -> "后退15秒"; else -> "灯效控制"
         }) {
         AmIcon(icon, Modifier.size(22.dp), tint = if (selected) Color.White else AmInk)
-    }
-}
-
-@Composable
-private fun AmTextButton(text: String, color: Color = AmBlue, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    Box(
-        modifier
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .clip(RoundedCornerShape(10.dp))
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        AmText(text, style = AmBody.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = color))
     }
 }
 
@@ -729,30 +715,37 @@ private fun Modifier.forwardNativeButtonInput(input: NativeButtonInput): Modifie
 }
 
 @Composable
-fun AmNowPlayingBar(
+internal fun AmNowPlayingBar(
     backdrop: Backdrop,
     title: String,
     subtitle: String,
-    colorHex: String,
     playing: Boolean?,
     onToggle: () -> Unit,
     onForward: (() -> Unit)?,
     onOpen: () -> Unit,
-    modifier: Modifier = Modifier,
-    onArtworkBounds: (Rect) -> Unit = {},
+    onClose: () -> Unit,
+    motion: AmPlayerMotionState?,
 ) {
     val settings = LocalGlassSettings.current
     val layerSize = LocalMiniLayerSize.current
     val input = remember { NativeButtonInput() }
     val transform = remember { mutableStateOf(AmMiniTransform()) }
+    val drag = if (motion == null) Modifier else Modifier.draggable(
+        state = rememberDraggableState(motion::dragBy),
+        orientation = Orientation.Vertical,
+        onDragStarted = { motion.beginDrag(); onOpen() },
+        onDragStopped = { velocity -> motion.endDrag(velocity, fromMini = true, onDismiss = onClose) },
+    )
     Box(
         Modifier
             .fillMaxWidth()
-            .height(43.dp).then(modifier)
+            .height(43.dp).onPlayerBounds { motion?.miniBounds = it }
+            .then(drag)
             .then(if (settings.enabled) Modifier.forwardNativeButtonInput(input) else Modifier)
             .then(if (!settings.enabled) Modifier.clip(Capsule()).background(AmFill) else Modifier)
-            .semantics { contentDescription = "展开播放器" }
-            .clickable(onClick = onOpen),
+            .then(if (motion != null) {
+                Modifier.clickable(role = Role.Button, onClickLabel = "展开播放器", onClick = onOpen)
+            } else Modifier),
     ) {
         if (settings.enabled) NativeLiquidButton(
             backdrop = backdrop,
@@ -775,27 +768,37 @@ fun AmNowPlayingBar(
             }.padding(start = 16.dp, end = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(30.dp).onGloballyPositioned { onArtworkBounds(it.boundsInRoot()) }, contentAlignment = Alignment.Center) {
-                AmPlayerArtwork(colorHex, Modifier.fillMaxSize().clip(RoundedCornerShape(5.dp)))
-            }
+            AmPlayerArtwork(Modifier.size(30.dp).onPlayerBounds {
+                if (motion != null) motion.miniElements = motion.miniElements.copy(artwork = it)
+            }.graphicsLayer {
+                alpha = if (motion?.isShared(motion.sourceElements.artwork, motion.fullElements.artwork) == true) 0f else 1f
+            }.clip(RoundedCornerShape(5.dp)))
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 // The reference caps the mini at 1.5x; keep the full title in accessibility.
                 val density = LocalDensity.current
                 CompositionLocalProvider(LocalDensity provides androidx.compose.ui.unit.Density(
                     density.density, density.fontScale.coerceAtMost(1.5f))) {
-                    AmText(title, style = TextStyle(fontSize = 13.sp, lineHeight = 14.sp,
-                        fontWeight = FontWeight.Medium, color = AmInk), maxLines = 1)
+                    AmPlayerTitle(title, 13f, 14f, Modifier.fillMaxWidth().onPlayerBounds {
+                        if (motion != null) motion.miniElements = motion.miniElements.copy(title = it)
+                    }.graphicsLayer {
+                        alpha = if (motion?.isShared(motion.sourceElements.title, motion.fullElements.title) == true) 0f else 1f
+                    })
                     if (subtitle.isNotBlank()) AmText(subtitle, style = TextStyle(fontSize = 12.sp,
                         lineHeight = 12.sp, color = AmSecondary), maxLines = 1)
                 }
             }
             if (playing != null) {
                 Box(
-                    Modifier.semantics { contentDescription = if (playing == true) "暂停" else "播放" }.size(40.dp).clip(CircleShape).clickable(onClick = onToggle),
+                    Modifier.semantics { contentDescription = if (playing) "暂停" else "播放" }
+                        .size(40.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onToggle),
                     contentAlignment = Alignment.Center,
                 ) {
-                    AmIcon(ImageVector.vectorResource(if (playing) R.drawable.am_mini_pause else R.drawable.am_mini_play), Modifier.size(32.dp))
+                    AmPlaybackGlyph(playing, Modifier.size(25.dp).onPlayerBounds {
+                        if (motion != null) motion.miniElements = motion.miniElements.copy(toggle = it)
+                    }.graphicsLayer {
+                        alpha = if (motion?.isShared(motion.sourceElements.toggle, motion.fullElements.toggle) == true) 0f else 1f
+                    })
                 }
                 if (onForward != null) {
                     Box(
@@ -1106,8 +1109,8 @@ fun AmControlPage(
             AmControlModeButton(backdrop, 2, mode, Modifier.weight(1f), onMode)
             AmControlModeButton(backdrop, 0, mode, Modifier.weight(1f), onMode)
             AmMainButton(
-                backdrop, mode != 0, amColor(previewColor), Modifier.size(72.dp), onClick = onMainToggle,
-                description = if (mode != 0) "关灯" else "开灯", controlTouch = true,
+                mode != 0, Modifier.size(72.dp), onClick = onMainToggle,
+                description = if (mode != 0) "关灯" else "开灯",
             )
             AmControlModeButton(backdrop, 5, mode, Modifier.weight(1f), onMode)
             AmControlModeButton(backdrop, 3, mode, Modifier.weight(1f), onMode)
@@ -1158,7 +1161,6 @@ fun AmLibraryPage(
     showFollowOffset: Boolean,
     biliFollowing: Boolean,
     followHint: String?,
-    onConfirmBiliVideo: (() -> Unit)?,
     onFollowToggle: () -> Unit,
     onFollowOffset: (Long) -> Unit,
     onImport: () -> Unit,
@@ -1282,12 +1284,6 @@ fun AmLibraryPage(
                             Spacer(Modifier.height(8.dp))
                             AmText(followHint, style = AmFootnote.copy(color = AmSecondary))
                         }
-                        if (onConfirmBiliVideo != null) {
-                            Spacer(Modifier.height(8.dp))
-                            AmGlassButton(backdrop, onConfirmBiliVideo, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                                AmText("确认当前 B 站视频", style = AmFootnote)
-                            }
-                        }
                         Spacer(Modifier.height(10.dp))
                         Row(
                             Modifier.fillMaxWidth(),
@@ -1296,7 +1292,7 @@ fun AmLibraryPage(
                         ) {
                             AmRoundButton(backdrop, false, Modifier.size(44.dp), onClick = onOpenVideo, icon = Icons.Outlined.OndemandVideo)
                             AmRoundButton(backdrop, false, Modifier.size(44.dp), onClick = { onSeek((positionMs - 15_000L).coerceAtLeast(0L)) }, icon = Icons.Outlined.FastRewind)
-                            AmMainButton(backdrop, playing, amColor(previewColor), Modifier.size(62.dp), onClick = if (playing) onPause else onPlay)
+                            AmMainButton(playing, Modifier.size(62.dp), onClick = if (playing) onPause else onPlay)
                             AmRoundButton(backdrop, false, Modifier.size(44.dp), onClick = { onSeek((positionMs + 15_000L).coerceAtMost(project.durationMs)) }, icon = Icons.Outlined.FastForward)
                             AmRoundButton(backdrop, false, Modifier.size(44.dp), onClick = onStop, icon = Icons.Outlined.PowerSettingsNew)
                         }
@@ -1396,6 +1392,7 @@ fun AmDevicePage(
     bottomPadding: () -> Dp,
 ) {
     val connected = state == LightStickController.State.CONNECTED
+    val connecting = state == LightStickController.State.CONNECTING
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
         AmPageHeader(backdrop, "设备")
         AmCard(backdrop, Modifier.fillMaxWidth(), corner = 14.dp) {
@@ -1428,7 +1425,7 @@ fun AmDevicePage(
             if (state == LightStickController.State.SCANNING) "正在搜索…" else "搜索 IAG 荧光棒",
             Modifier.fillMaxWidth().height(52.dp),
             primary = true,
-            enabled = state != LightStickController.State.SCANNING,
+            enabled = state != LightStickController.State.SCANNING && !connecting && !connected,
             onClick = onScan,
         )
         Spacer(Modifier.height(8.dp))
@@ -1439,7 +1436,9 @@ fun AmDevicePage(
             Spacer(Modifier.height(8.dp))
             devices.forEach { candidate ->
                 Row(
-                    Modifier.fillMaxWidth().clickable { onConnect(candidate) }.padding(vertical = 4.dp),
+                    Modifier.fillMaxWidth()
+                        .clickable(enabled = !connecting && !connected, role = Role.Button, onClickLabel = "连接") { onConnect(candidate) }
+                        .padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     AmIcon(Icons.Outlined.Bluetooth, Modifier.size(26.dp))
@@ -1448,7 +1447,9 @@ fun AmDevicePage(
                         AmText(candidate.name, style = AmRowTitle.copy(fontSize = 16.sp))
                         AmText("${candidate.address} · ${candidate.rssi} dBm${if (candidate.isKnownIag) " · IAG" else ""}", style = AmCaption1)
                     }
-                    AmTextButton("连接") { onConnect(candidate) }
+                    if (!connecting && !connected) {
+                        AmText("连接", Modifier.padding(horizontal = 8.dp), AmBody.copy(color = AmBlue))
+                    }
                 }
                 Box(Modifier.fillMaxWidth().padding(start = 42.dp).height(0.75.dp).background(AmSeparator))
             }

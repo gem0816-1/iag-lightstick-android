@@ -166,6 +166,7 @@ class StickBackendIntegrationTest {
         val project = JSONObject().put("version", 1).put("timeline_name", "跨端编排 🌟")
             .put("fps", JSONObject().put("numerator", 60_000).put("denominator", 1001))
             .put("duration_frames", 39_000).put("cues", cues)
+        // The backend in this checkout uses the original Cue upload contract.
         val payload = JSONObject().put("openId", owner).put("secret", secret).put("project", project)
             .toString().toByteArray(Charsets.UTF_8)
         assertTrue(payload.size > 1024 * 1024)
@@ -183,9 +184,11 @@ class StickBackendIntegrationTest {
         } finally { connection.disconnect() }
         val row = client.cloudArrangements().single()
         assertEquals("跨端编排 🌟", row.name)
-        val json = client.downloadCloudArrangement(row.id)
+        val download = client.downloadCloudArrangement(row.id)
+        assertNull(download.videoUrl)
+        assertFalse(JSONObject(download.projectJson).has("video_url"))
         val storage = ArrangementStorage(temporary.resolve("downloaded").toFile())
-        val imported = storage.importJson(json, row.id)
+        val imported = storage.saveCloudDownload(row.id, download)
         val resolve = checkNotNull(imported.resolve)
         val expected = ResolveCueSheet.fromJson(project.toString())
         assertEquals(13_000, resolve.cues.size)
@@ -194,8 +197,10 @@ class StickBackendIntegrationTest {
         assertTrue(expected.cues == resolve.cues)
         assertEquals(255, resolve.sample(0).state.speed)
         assertEquals(ResolveLightState.BLACK, resolve.sample(20).state)
-        assertEquals(imported.id, storage.importJson(json, row.id).id)
-        assertEquals(1, storage.list().size)
+        assertEquals(imported.id, storage.saveCloudDownload(row.id, download).id)
+        val reloaded = ArrangementStorage(temporary.resolve("downloaded").toFile())
+        assertEquals("", reloaded.list().single().arrangement.videoUrl)
+        assertEquals(download.projectJson, reloaded.rawJson(imported.id))
     }
 
     private fun findBackend(): Path {

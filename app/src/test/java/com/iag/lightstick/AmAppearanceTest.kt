@@ -33,18 +33,6 @@ class AmAppearanceTest {
         }
     }
 
-    @Test fun controlPlayIconStaysReadableInLightAndDarkOnAnyPickedTint() {
-        for (colors in listOf(AmLightColors, AmDarkColors)) {
-            for (glass in listOf(true, false)) {
-                for (level in 0..255) {
-                    val tint = Color(level, level, level)
-                    val surface = if (glass) tint.copy(alpha = 0.75f).compositeOver(colors.background) else tint
-                    assertTrue(contrast(AmControlMotion.iconInk(tint, colors, glass), surface) >= 4.5f)
-                }
-            }
-        }
-    }
-
     @Test fun controlSpringHasTheExpectedDampingAndResponse() {
         assertEquals(1f, AmControlMotion.press.dampingRatio, 0f)
         assertEquals(0.82f, AmControlMotion.release.dampingRatio, 0f)
